@@ -1,4 +1,4 @@
-"""Exercise orchestration boundaries without cloud requests or robot controls."""
+"""One model call, three stages, regeneration and no repeated playback."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from integrations import ModelConnection, ModelSettings
-from performance import PerformanceManager, Poem, plan_performance
-from robot_poet.model import BundleAudio, Config, Job, RobotInventory, Segment
+from poet_app.llm import ModelConnection, ModelSettings
+from poet_app.performance import PerformanceManager
+from poet_app.poetry import Poem, PoetrySpec, generate_plan, render_prompt
+from robot_poet.model import BundleAudio, Config, Job, RobotInventory, Segment, save_model
 
 ROBOT = {
     "ssh": {"host": "test-robot"},
@@ -23,19 +24,22 @@ ROBOT = {
         "domain_id": 100,
     },
 }
-POEM = {
+PLAN = {
     "title": "春晓",
     "author": "孟浩然",
     "era": "唐",
-    "body": "春眠不觉晓。",
-    "source_note": "已有诗词",
-    "sound_opening": "轻柔音乐开场。",
-    "sound_ending": "音乐渐弱。",
-    "segments": [{"text": "春眠不觉晓。", "direction": "温柔舒缓。", "start": 0.3, "end": 3.0}],
+    "source_note": "已有诗词，请核对。",
+    "lines": [
+        {"text": "春眠不觉晓。", "direction": "温柔舒缓。", "expression": "微笑", "action": "欢迎"}
+    ],
 }
-PLAN = {"sequence": [{"expression": "微笑", "action": "欢迎"}]}
-INVENTORY = RobotInventory(expressions=["微笑"], actions=["欢迎", "自检"])
+INVENTORY = RobotInventory(expressions=["微笑"], actions=["欢迎", "手垂下", "自检"])
 REQUEST = {"id": "job-" + "a" * 32, "topic": "春晓"}
+LLM = ModelSettings(
+    deepseek=ModelConnection(
+        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
+    )
+)
 
 
 class PerformanceTests(unittest.TestCase):
@@ -43,18 +47,16 @@ class PerformanceTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
-        config = self.root / "robot.json"
-        config.write_text(json.dumps(ROBOT), encoding="utf-8")
-        self.manager = PerformanceManager(self.root / "jobs", config)
-        self.addCleanup(self.manager.close)
+        self.config_path = self.root / "robot.json"
+        self.config_path.write_text(json.dumps(ROBOT), encoding="utf-8")
+        self.manager = PerformanceManager(self.root / "jobs", self.config_path)
         self.addCleanup(patch.stopall)
-        patch("performance.configured_key", return_value="test-key").start()
-        patch("performance.transport.inventory", return_value=INVENTORY).start()
-        self.llm = patch(
-            "performance.call_model", side_effect=[json.dumps(POEM), json.dumps(PLAN)]
-        ).start()
-        patch("performance.synthesize", return_value=b"ID3test-audio").start()
-        prepared = Job(
+        self.addCleanup(self.manager.close)
+        patch("poet_app.performance.configured_key", return_value="test-key").start()
+        patch("poet_app.performance.transport.inventory", return_value=INVENTORY).start()
+        self.llm = patch("poet_app.poetry.call_model", return_value=json.dumps(PLAN)).start()
+        self.audio = patch("poet_app.performance.synthesize", return_value=b"test-wav").start()
+        self.prepared = Job(
             job_id=REQUEST["id"],
             source_version=2,
             playback=Config.model_validate(ROBOT).playback,
@@ -66,160 +68,111 @@ class PerformanceTests(unittest.TestCase):
                 )
             ],
         )
-        patch("performance.prepare", return_value=prepared).start()
+
+        def prepare(*args: Any, **kwargs: Any) -> Job:
+            args[3].mkdir()
+            save_model(args[3] / "job.json", self.prepared)
+            return self.prepared
+
+        patch("poet_app.performance.prepare", side_effect=prepare).start()
 
     def finish(self) -> None:
         assert self.manager.worker is not None
         self.manager.worker.join(timeout=3)
         self.assertFalse(self.manager.worker.is_alive())
 
-    def test_success_persists_plan_and_duplicate_request_does_not_replay(self) -> None:
+    def test_three_stages_call_model_once_and_never_replay(self) -> None:
         def run(*args: Any, **kwargs: Any) -> int:
-            kwargs["on_event"]({"type": "player", "state": "START"})
-            kwargs["on_event"]({"type": "segment", "state": "running", "id": "sentence-0001"})
-            kwargs["on_event"]({"type": "job", "state": "succeeded"})
+            for event in [
+                {"type": "player", "state": "START"},
+                {"type": "segment", "state": "running", "id": "sentence-0001"},
+                {"type": "action", "state": "ended", "action_id": "test-action", "name": "欢迎"},
+                {"type": "job", "state": "succeeded"},
+            ]:
+                kwargs["on_event"](event)
             return 0
 
-        with patch("performance.run_job", side_effect=run) as execute:
-            self.manager.start(
-                REQUEST,
-                ModelSettings(
-                    deepseek=ModelConnection(
-                        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
-                    )
-                ),
-            )
+        with patch("poet_app.performance.run_job", side_effect=run) as execute:
+            self.manager.generate(REQUEST, LLM)
+            self.finish()
+            self.assertEqual(self.manager.get().state, "ready")
+            self.audio.assert_not_called()
+            execute.assert_not_called()
+            with self.assertRaises(ValueError):
+                self.manager.play(REQUEST["id"])
+            self.manager.audio(REQUEST["id"])
+            self.finish()
+            self.assertEqual(self.manager.get().state, "audio_ready")
+            execute.assert_not_called()
+            self.manager.audio(REQUEST["id"])
+            self.assertEqual(self.audio.call_count, 1)
+            self.manager = PerformanceManager(self.root / "jobs", self.config_path)
+            self.manager.play(REQUEST["id"])
             self.finish()
             result = self.manager.get()
-            assert result is not None
             self.assertEqual(result.state, "succeeded")
+            self.assertEqual(result.actions["test-action"].state, "ended")
+            self.manager.play(REQUEST["id"])
+            self.manager.generate(REQUEST, ModelSettings())
+            self.assertEqual(self.llm.call_count, 1)
+            self.assertEqual(self.audio.call_count, 1)
+            self.assertEqual(execute.call_count, 1)
             task = json.loads((self.root / "jobs" / result.id / "task.json").read_text())
-            self.assertEqual(task["sequence"], PLAN["sequence"])
-            self.assertEqual(self.manager.start(REQUEST, ModelSettings()).state, "succeeded")
-            self.assertEqual(execute.call_count, 1)
-            self.assertEqual(self.llm.call_count, 2)
+            self.assertEqual(task["sequence"], [{"expression": "微笑", "action": "欢迎"}])
+            prompt = self.audio.call_args.args[0]
+            self.assertIn("春眠不觉晓。", prompt)
+            self.assertIn("温柔舒缓。", prompt)
+            self.assertNotIn("微笑", prompt)
+            self.assertNotIn("欢迎", prompt)
 
-    def test_unknown_result_survives_restart_without_replay(self) -> None:
-        def run(*args: Any, **kwargs: Any) -> int:
-            kwargs["on_event"]({"type": "local", "state": "uploaded"})
-            kwargs["on_event"]({"type": "local", "state": "unknown", "error": "SSH lost"})
-            return 1
+    def test_missing_action_is_regenerated_without_fallback(self) -> None:
+        missing = PLAN | {"lines": [PLAN["lines"][0] | {"action": None}]}
+        self.llm.side_effect = [json.dumps(missing), json.dumps(PLAN)]
+        self.manager.generate(REQUEST, LLM)
+        self.finish()
+        self.assertEqual(self.manager.get().state, "ready")
+        self.assertEqual(self.llm.call_count, 2)
+        self.assertIn("遗漏身体动作", self.llm.call_args.args[1][-1]["content"])
+        self.audio.assert_not_called()
 
-        with patch("performance.run_job", side_effect=run) as execute:
-            self.manager.start(
-                REQUEST,
-                ModelSettings(
-                    deepseek=ModelConnection(
-                        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
-                    )
-                ),
-            )
-            self.finish()
-            restored = PerformanceManager(self.root / "jobs", self.root / "robot.json")
-            result = restored.get()
-            assert result is not None
-            self.assertEqual(result.state, "unknown")
-            self.assertEqual(restored.start(REQUEST, ModelSettings()).state, "unknown")
-            self.assertEqual(execute.call_count, 1)
+    def test_invalid_plan_stops_before_audio(self) -> None:
+        missing = PLAN | {"lines": [PLAN["lines"][0] | {"action": None}]}
+        self.llm.return_value = json.dumps(missing)
+        self.manager.generate(REQUEST, LLM)
+        self.finish()
+        self.assertEqual(self.manager.get().state, "failed")
+        self.assertIn("连续三次", self.manager.get().message)
+        self.audio.assert_not_called()
 
-    def test_cancel_during_generation_never_starts_audio_or_robot(self) -> None:
+    def test_cancel_during_generation_does_not_advance(self) -> None:
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
         def generate(*args: Any, **kwargs: Any) -> str:
             entered.set()
             release.wait(timeout=2)
-            return json.dumps(POEM)
+            return json.dumps(PLAN)
 
         self.llm.side_effect = generate
-        with patch("performance.run_job") as execute, patch("performance.synthesize") as audio:
-            self.manager.start(
-                REQUEST,
-                ModelSettings(
-                    deepseek=ModelConnection(
-                        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
-                    )
-                ),
-            )
-            self.assertTrue(entered.wait(timeout=2))
-            self.assertEqual(self.manager.start(REQUEST, ModelSettings()).id, REQUEST["id"])
-            with self.assertRaises(ValueError):
-                self.manager.start(
-                    REQUEST | {"id": "job-" + "b" * 32},
-                    ModelSettings(
-                        deepseek=ModelConnection(
-                            base_url="https://api.deepseek.com",
-                            model="deepseek-flash",
-                            api_key="test",
-                        )
-                    ),
-                )
-            self.manager.cancel(REQUEST["id"])
-            release.set()
-            self.finish()
-            result = self.manager.get()
-            assert result is not None
-            self.assertEqual(result.state, "cancelled")
-            execute.assert_not_called()
-            audio.assert_not_called()
+        self.manager.generate(REQUEST, LLM)
+        self.assertTrue(entered.wait(timeout=2))
+        self.manager.cancel(REQUEST["id"])
+        release.set()
+        self.finish()
+        self.assertEqual(self.manager.get().state, "cancelled")
+        self.audio.assert_not_called()
 
-    def test_plan_rejects_unsupported_expression(self) -> None:
-        poem = Poem(
-            title="春晓",
-            author="孟浩然",
-            era="唐",
-            source_note="",
-            body="春眠不觉晓。",
-            tts_prompt="",
-            duration_seconds=3.0,
-            segments=POEM["segments"],
-            checks=[],
-        )
-        self.llm.side_effect = [
-            json.dumps({"sequence": [{"expression": "不存在", "action": None}]})
-        ] * 3
-        with self.assertRaisesRegex(ValueError, "不支持"):
-            plan_performance(poem, INVENTORY, ModelSettings())
-
-    def test_missing_actions_are_returned_to_model_before_audio(self) -> None:
-        missing = {"sequence": [{"expression": "微笑", "action": None}]}
-        self.llm.side_effect = [json.dumps(POEM), json.dumps(missing), json.dumps(PLAN)]
-        with patch("performance.run_job", return_value=130):
-            self.manager.start(
-                REQUEST,
-                ModelSettings(
-                    deepseek=ModelConnection(
-                        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
-                    )
-                ),
+    def test_supplied_text_and_required_fields(self) -> None:
+        spec = PoetrySpec(topic="春晓", source_text="春眠不觉晓，处处闻啼鸟。")
+        with self.assertRaisesRegex(ValueError, "原文"):
+            generate_plan(spec, INVENTORY, LLM, threading.Event())
+        with self.assertRaises(ValueError):
+            Poem.model_validate(
+                PLAN
+                | {"lines": [{"text": "春眠不觉晓。", "direction": "轻柔", "expression": "微笑"}]}
             )
-            self.finish()
-        self.assertEqual(self.llm.call_count, 3)
-        messages = self.llm.call_args.args[1]
-        self.assertIn("遗漏身体动作", messages[-1]["content"])
-        result = self.manager.get()
-        assert result is not None
-        self.assertEqual(result.sequence[0].action, "欢迎")
-
-    def test_repeated_missing_actions_stop_before_synthesis(self) -> None:
-        missing = {"sequence": [{"expression": "微笑", "action": None}]}
-        self.llm.side_effect = [json.dumps(POEM)] + [json.dumps(missing)] * 3
-        with patch("performance.synthesize") as audio, patch("performance.run_job") as execute:
-            self.manager.start(
-                REQUEST,
-                ModelSettings(
-                    deepseek=ModelConnection(
-                        base_url="https://api.deepseek.com", model="deepseek-flash", api_key="test"
-                    )
-                ),
-            )
-            self.finish()
-            result = self.manager.get()
-            assert result is not None
-            self.assertEqual(result.state, "failed")
-            self.assertIn("连续三次", result.message)
-            audio.assert_not_called()
-            execute.assert_not_called()
+        prompt = render_prompt(PoetrySpec(topic="春晓"), Poem.model_validate(PLAN))
+        self.assertNotIn("start", prompt)
 
 
 if __name__ == "__main__":

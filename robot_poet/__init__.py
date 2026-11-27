@@ -1,1 +1,1 @@
-"""SSH orchestration for segmented robot audio and expressions."""
+"""Audio preparation, SSH transport and robot playback execution."""

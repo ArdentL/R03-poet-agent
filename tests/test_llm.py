@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from integrations import ModelSettings, call_model, public_config, update_config
-from settings_store import SettingsStore
+from poet_app.llm import ModelSettings, call_model, public_config, update_config
+from poet_app.settings import SettingsStore
 
 
 class ModelTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class ModelTests(unittest.TestCase):
         reply = {
             "choices": [{"message": {"content": '{"body":"春眠不觉晓"}'}, "finish_reason": "stop"}]
         }
-        with patch("integrations.build_opener") as opener:
+        with patch("poet_app.llm.build_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(json.dumps(reply).encode())
             self.assertIn("春眠不觉晓", call_model(config, [{"role": "user", "content": "春晓"}]))
             request = opener.return_value.open.call_args.args[0]
@@ -50,7 +50,7 @@ class ModelTests(unittest.TestCase):
                     "smtp_password": "removed",
                 }
             ).encode()
-            with patch("settings_store.dpapi", side_effect=lambda content, **kwargs: content):
+            with patch("poet_app.settings.dpapi", side_effect=lambda content, **kwargs: content):
                 store.path.write_bytes(stored)
                 migrated = SettingsStore(Path(folder))
                 migrated.save({})

@@ -113,22 +113,8 @@ dialog::backdrop { background: rgb(20 31 58 / .56); }
 .poetry-kind { display: flex; flex-wrap: wrap; gap: 16px; margin: 16px 0 0; padding: 0; border: 0; }
 .poetry-kind label { display: inline-flex; align-items: center; gap: 7px; font-size: .9rem; }
 .poetry-kind input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); }
-.poetry-metadata { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 12px 8px 0; }
-.poetry-metadata label { font-size: .82rem; color: var(--muted); min-width: 0; }
-.poetry-metadata input { font: .95rem var(--sans); font-weight: 400; padding: 5px 0; border-bottom-color: var(--line); }
-.tts-section { margin-top: 25px; padding-top: 20px; border-top: 1px solid var(--line); }
-.tts-note { margin: 9px 0 12px; }
-#tts-prompt { min-height: 350px; font-size: .9rem; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
-#poetry-stale { color: #9a3228; }
 #poetry-audio { display: block; width: 100%; margin-top: 12px; }
 #download-audio { text-decoration: none; }
-.performance-sequence { padding-left: 1.4rem; font-size: .85rem; }
-.performance-sequence li { margin-top: 10px; }
-.performance-sequence strong, .performance-sequence span { display: block; }
-.performance-sequence span { color: var(--muted); margin-top: 3px; }
-#poetry-workspace .paper input { font-size: 1.5rem; }
-#poetry-workspace .poetry-metadata input { font-size: .95rem; }
-#poetry-workspace .paper textarea { font-size: 1.1rem; }
 #poetry-workspace .action-row .button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 @media (max-width: 900px) {
@@ -153,3 +139,13 @@ dialog::backdrop { background: rgb(20 31 58 / .56); }
   .draft-actions { gap: 5px; }
   .draft-actions .button { padding-inline: 8px; }
 }
+
+.poetry-options { margin-top: 18px; }
+.poetry-options summary { color: var(--blue); font-size: .9rem; }
+.plan-note { padding: 14px 20px; }
+.plan-table-wrap { overflow-x: auto; }
+.plan-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.plan-table th, .plan-table td { padding: 12px 14px; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+.plan-table th { white-space: nowrap; color: var(--muted); }
+.plan-table td:first-child { min-width: 130px; font-family: var(--serif); font-size: 1rem; }
+#cancel-performance { margin-top: 10px; }

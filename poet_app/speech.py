@@ -13,7 +13,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 from uuid import uuid4
 
-from integrations import IntegrationError, NoApiRedirect
+from . import PROJECT_ROOT
+from .llm import IntegrationError, NoApiRedirect
 
 ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/create"
 MODEL = "seed-audio-1.0"
@@ -51,7 +52,7 @@ def robot_wav(audio: bytes) -> bytes:
 
 
 def configured_key() -> str:
-    app_dir = Path(__file__).resolve().parent
+    app_dir = PROJECT_ROOT
     env_paths = [app_dir / ".env", app_dir.parent / "sdk" / ".env"]
     if env_file := os.getenv("POET_AUDIO_ENV_FILE"):
         env_paths.insert(0, Path(env_file))

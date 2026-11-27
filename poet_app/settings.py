@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
-from integrations import ModelSettings, update_config
+from .llm import ModelSettings, update_config
 
 
 class SettingsError(ValueError):
