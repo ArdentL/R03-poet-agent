@@ -19,7 +19,7 @@ from types import FrameType
 from typing import Any, Literal, Protocol
 
 try:
-    from .wire import (
+    from contracts.wire import (
         ACTION_NAMES,
         CHUNK_MS,
         PLAYBACK_RATE,

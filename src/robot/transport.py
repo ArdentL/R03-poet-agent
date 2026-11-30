@@ -12,8 +12,10 @@ import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from .model import Config, RobotInventory
-from .wire import BUNDLE_FILES, ValidationError
+from contracts import RobotInventory
+from contracts.wire import BUNDLE_FILES, ValidationError
+
+from .model import Config
 
 STAGE_CODE = r"""
 import json, pathlib, re, shutil, sys, tarfile

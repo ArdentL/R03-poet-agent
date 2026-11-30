@@ -1,89 +1,35 @@
 """Text-to-audio integration for the Doubao Speech HTTP API."""
 
 import base64
-import io
 import json
-import os
 import re
-import struct
 import wave
 from http.client import HTTPException
-from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from . import PROJECT_ROOT
-from .llm import IntegrationError, NoApiRedirect
+from contracts import IntegrationError
+
+from .processing import robot_wav
 
 ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/create"
 MODEL = "seed-audio-1.0"
 PROMPT_LIMIT = 3000
 RESPONSE_LIMIT = 16 * 1024 * 1024
-KEY_NAMES = ("DOUBAO_SPEECH_API_KEY", "DOUBAO_AUDIO_API_KEY", "ARK_API_KEY")
 
 
-def robot_wav(audio: bytes) -> bytes:
-    with wave.open(io.BytesIO(audio), "rb") as source:
-        channels = source.getnchannels()
-        frame_count = source.getnframes()
-        if (
-            source.getsampwidth() != 2
-            or source.getframerate() != 24000
-            or channels not in (1, 2)
-            or frame_count == 0
-        ):
-            raise ValueError("Unsupported robot WAV format")
-        frames = source.readframes(frame_count)
-        if len(frames) != frame_count * channels * 2:
-            raise ValueError("Incomplete WAV frames")
-    if channels == 1:
-        return audio
-    mono = bytearray(frame_count * 2)
-    for index, (left, right) in enumerate(struct.iter_unpack("<hh", frames)):
-        struct.pack_into("<h", mono, index * 2, (left + right) // 2)
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as output:
-        output.setnchannels(1)
-        output.setsampwidth(2)
-        output.setframerate(24000)
-        output.writeframes(mono)
-    return buffer.getvalue()
+class NoApiRedirect(HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
 
 
-def configured_key() -> str:
-    app_dir = PROJECT_ROOT
-    env_paths = [app_dir / ".env", app_dir.parent / "sdk" / ".env"]
-    if env_file := os.getenv("POET_AUDIO_ENV_FILE"):
-        env_paths.insert(0, Path(env_file))
-    values: dict[str, str] = {}
-    for path in env_paths:
-        try:
-            lines = path.read_text(encoding="utf-8-sig").splitlines()
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError) as error:
-            raise IntegrationError("无法以 UTF-8 读取音频服务的 .env 配置。") from error
-        for line in lines:
-            name, separator, value = line.strip().removeprefix("export ").partition("=")
-            name = name.strip()
-            if not separator or name not in KEY_NAMES:
-                continue
-            value = value.strip().strip("\"'")
-            if value:
-                values.setdefault(name, value)
-    for name in KEY_NAMES:
-        if key := (os.getenv(name, "").strip() or values.get(name)):
-            if not re.fullmatch(r"[!-~]+", key):
-                raise IntegrationError("音频服务的 API Key 格式无效。")
-            return key
-    raise IntegrationError("请在 .env 中配置豆包语音控制台的 DOUBAO_SPEECH_API_KEY。")
-
-
-def synthesize(prompt: str) -> bytes:
+def synthesize(prompt: str, api_key: str) -> bytes:
     if not prompt.strip() or len(prompt) > PROMPT_LIMIT:
         raise ValueError(f"音频提示词须为 1 到 {PROMPT_LIMIT} 个字符。")
-    key = configured_key()
     payload = {
         "model": MODEL,
         "text_prompt": prompt,
@@ -95,7 +41,7 @@ def synthesize(prompt: str) -> bytes:
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "X-Api-Key": key,
+            "X-Api-Key": api_key,
             "X-Api-Request-Id": str(uuid4()),
         },
     )

@@ -1,13 +1,13 @@
 # 机器人执行与调试
 
-本文的命令均从仓库根目录执行。日常网页操作见 [README](../README.md)；本页用于已有音频的独立执行、配置和排障。
+先按 [README](../README.md) 安装项目，本文的命令均从仓库根目录执行。本页用于已有音频的独立执行、配置和排障。
 
 ## 单任务命令行
 
 复制 `config/robot.example.json` 为 `config/robot.json`，填写连接信息。日常只需一条命令：
 
 ```bash
-.venv/bin/python -m robot_poet run examples/task.json --config config/robot.json --yes
+robot-poet run examples/task.json --config config/robot.json --yes
 ```
 
 自动完成分析／缓存复用、峰值归一、打包、上传、实机清单与链路检查、播放、报告和清理。
@@ -40,7 +40,7 @@
 需要单独预览时（不会连接机器人）：
 
 ```bash
-.venv/bin/python -m robot_poet analyze examples/task.json --config config/robot.json
+robot-poet analyze examples/task.json --config config/robot.json
 ```
 
 默认缓存为任务旁的 `task.timeline.json`，可用 `--timeline PATH` 指定。
@@ -142,14 +142,16 @@ STOP 已有的默认回位行为保留，不重复发回位；STOP 受理不代�
 
 ## 任务包边界
 
-`robot_poet/model.py` 的 Pydantic 模型定义任务、配置和任务包，`wire.py` 提供标准库 JSON 校验和哈希。
+`src/robot/model.py` 的 Pydantic 模型定义任务、机器人配置和任务包；`src/contracts/` 定义共享数据，
+其中 `wire.py` 提供标准库 JSON 校验和哈希。`src/app/preparation.py` 串联音频处理与任务包装配，
+`src/robot/client.py` 负责共享执行生命周期，网页和 CLI 均调用它。
 本地导出任务包 JSON Schema，机器人无需安装 Pydantic。上传文件只有 `audio.wav`、`job.json`、
 `job.schema.json`、`remote.py` 和 `wire.py`。远端执行器只依赖机器人现有 ROS 环境及 Python 标准库。
 
 ```bash
-python -m robot_poet run examples/task.json --config config/robot.json --check
-python -m robot_poet prepare examples/task.json --config config/robot.json --output build/demo
-python -S build/demo/remote.py --bundle build/demo --validate
+robot-poet run examples/task.json --config config/robot.json --check
+robot-poet prepare examples/task.json --config config/robot.json --output output/demo
+python -S output/demo/remote.py --bundle output/demo --validate
 ```
 
 `--check` 查询清单和链路，不发送播放或舵机控制。`prepare` 与 `--validate` 完全离线。

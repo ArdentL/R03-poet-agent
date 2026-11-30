@@ -13,8 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from poet_app import speech
-from poet_app.llm import IntegrationError
+import _paths  # noqa: F401
+
+from app import settings
+from audio import speech
+from contracts import IntegrationError
 
 
 def wav_fixture(frames: bytes, *, channels: int = 1, width: int = 2, rate: int = 24000) -> bytes:
@@ -37,14 +40,13 @@ class SpeechTests(unittest.TestCase):
         (root / "sdk").mkdir()
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {}, clear=True).start()
-        patch.object(speech, "PROJECT_ROOT", self.app).start()
 
     def configure(self, text: str) -> None:
         (self.app / ".env").write_text(text, encoding="utf-8")
 
     def test_legacy_audio_key_is_loaded(self) -> None:
         self.configure("DOUBAO_AUDIO_API_KEY=legacy-speech-key\n")
-        self.assertEqual(speech.configured_key(), "legacy-speech-key")
+        self.assertEqual(settings.configured_key(self.app), "legacy-speech-key")
 
     def test_speech_key_has_priority_over_alias_and_ark(self) -> None:
         self.configure(
@@ -52,12 +54,12 @@ class SpeechTests(unittest.TestCase):
             "DOUBAO_AUDIO_API_KEY=legacy-speech-key\n"
             "ARK_API_KEY=ark-key\n"
         )
-        self.assertEqual(speech.configured_key(), "current-speech-key")
+        self.assertEqual(settings.configured_key(self.app), "current-speech-key")
 
     def test_environment_alias_has_priority_over_ark(self) -> None:
         os.environ["DOUBAO_AUDIO_API_KEY"] = "environment-speech-key"
         self.configure("ARK_API_KEY=ark-key\n")
-        self.assertEqual(speech.configured_key(), "environment-speech-key")
+        self.assertEqual(settings.configured_key(self.app), "environment-speech-key")
 
     def test_explicit_env_file_and_utf8_bom_are_supported(self) -> None:
         config = Path(self.folder.name) / "audio.env"
@@ -67,18 +69,18 @@ class SpeechTests(unittest.TestCase):
         )
         os.environ["POET_AUDIO_ENV_FILE"] = str(config)
         self.configure("DOUBAO_SPEECH_API_KEY=local-speech-key\n")
-        self.assertEqual(speech.configured_key(), "explicit-speech-key")
+        self.assertEqual(settings.configured_key(self.app), "explicit-speech-key")
 
     def test_existing_sibling_sdk_config_is_supported(self) -> None:
         (self.app.parent / "sdk" / ".env").write_text(
             "DOUBAO_SPEECH_API_KEY=sibling-speech-key\n",
             encoding="utf-8",
         )
-        self.assertEqual(speech.configured_key(), "sibling-speech-key")
+        self.assertEqual(settings.configured_key(self.app), "sibling-speech-key")
 
     def test_existing_ark_fallback_is_preserved(self) -> None:
         self.configure("ARK_API_KEY=historical-key\n")
-        self.assertEqual(speech.configured_key(), "historical-key")
+        self.assertEqual(settings.configured_key(self.app), "historical-key")
 
     def upstream_error(self, status: int, body: bytes) -> str:
         self.configure("DOUBAO_SPEECH_API_KEY=test-key\n")
@@ -94,7 +96,7 @@ class SpeechTests(unittest.TestCase):
         with patch.object(speech, "build_opener") as opener:
             opener.return_value.open.side_effect = error
             with self.assertRaises(IntegrationError) as failure:
-                speech.synthesize("春眠不觉晓。")
+                speech.synthesize("春眠不觉晓。", settings.configured_key(self.app))
         return str(failure.exception)
 
     def test_resource_permission_failure_is_identified(self) -> None:
@@ -134,7 +136,7 @@ class SpeechTests(unittest.TestCase):
         )
         with patch.object(speech, "build_opener") as opener:
             opener.return_value.open.return_value = response
-            result = speech.synthesize("春眠不觉晓。")
+            result = speech.synthesize("春眠不觉晓。", settings.configured_key(self.app))
             request = opener.return_value.open.call_args.args[0]
         self.assertEqual(result, audio)
         self.assertEqual(request.full_url, "https://openspeech.bytedance.com/api/v3/tts/create")
@@ -159,7 +161,7 @@ class SpeechTests(unittest.TestCase):
         )
         with patch.object(speech, "build_opener") as opener:
             opener.return_value.open.return_value = response
-            return speech.synthesize("春眠不觉晓。")
+            return speech.synthesize("春眠不觉晓。", settings.configured_key(self.app))
 
     def test_stereo_wav_is_mixed_to_mono_for_robot(self) -> None:
         audio = wav_fixture(

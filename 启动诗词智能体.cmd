@@ -25,9 +25,9 @@ if errorlevel 1 goto no_python
 set "poetPython=python.exe"
 
 :run_server
-"%poetPython%" %poetPythonOption% -c "import pydantic, webrtcvad, imageio_ffmpeg" >nul 2>&1
+"%poetPython%" %poetPythonOption% -c "import app.bootstrap, webrtcvad, imageio_ffmpeg" >nul 2>&1
 if errorlevel 1 goto missing_dependencies
-"%poetPython%" %poetPythonOption% -B -X utf8 "%~dp0server.py"
+"%poetPython%" %poetPythonOption% -B -X utf8 -m app.bootstrap --project-root "%~dp0."
 set "poetExit=%errorlevel%"
 if "%poetExit%"=="0" exit /b 0
 echo 诗词智能体启动失败，返回码为 %poetExit%。请查看上方的错误信息。
@@ -36,7 +36,7 @@ exit /b %poetExit%
 
 :missing_dependencies
 echo 首次运行请先安装依赖：
-echo "%poetPython%" %poetPythonOption% -m pip install -r "%~dp0requirements.txt"
+echo "%poetPython%" %poetPythonOption% -m pip install -e .
 pause
 exit /b 1
 

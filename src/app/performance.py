@@ -10,15 +10,19 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from robot_poet import transport
-from robot_poet.audio import prepare
-from robot_poet.client import run_job
-from robot_poet.model import AutomaticTask, Job, Model, load_config, save_model
-from robot_poet.wire import JsonObject, read_json
+from audio.speech import synthesize
+from contracts import ExecutionEvent, Model
+from contracts.wire import JsonObject
+from poetry.llm import ModelSettings
+from poetry.model import Poem, PoetrySpec
+from poetry.planning import generate_plan, render_prompt
+from robot.bundle import execution_bundle
+from robot.client import inventory, run_job
+from robot.model import AutomaticTask, load_config
 
-from .llm import ModelSettings
-from .poetry import Poem, PoetrySpec, generate_plan, render_prompt
-from .speech import configured_key, synthesize
+from .preparation import prepare
+from .settings import configured_key
+from .storage import PerformanceStore
 
 JOB_ID = re.compile(r"job-[0-9a-f]{32}")
 TERMINAL = {"succeeded", "failed", "cancelled", "unknown"}
@@ -40,6 +44,10 @@ State = Literal[
 Stage = Literal["generate", "audio", "play"]
 
 
+class StageRequest(Model):
+    id: str = Field(pattern=r"^job-[0-9a-f]{32}$")
+
+
 class ActionProgress(Model):
     name: str
     state: str
@@ -54,30 +62,37 @@ class Performance(Model):
     plan: Poem | None = None
     audio_ready: bool = False
     controls_possible: bool = False
+    audio_attempt: StageRequest | None = None
+    requests: dict[str, Stage] = Field(default_factory=dict)
     actions: dict[str, ActionProgress] = Field(default_factory=dict)
 
 
 class PerformanceManager:
-    """Persist each stage; duplicate requests never synthesize or play a second time."""
+    """Reuse completed stages; each explicit request runs once with independent artifacts."""
 
-    def __init__(self, directory: Path, config_path: Path) -> None:
-        self.directory = directory
+    def __init__(
+        self,
+        directory: Path,
+        config_path: Path,
+        *,
+        project_root: Path,
+        store: PerformanceStore | None = None,
+    ) -> None:
+        self.store = store if store is not None else PerformanceStore(directory)
+        self.project_root = project_root
         self.config_path = config_path
         self.lock = threading.RLock()
         self.cancel_event = threading.Event()
         self.worker: threading.Thread | None = None
         self.current: Performance | None = None
-        for path in sorted(
-            directory.glob("job-*/performance.json"), key=lambda p: p.stat().st_mtime
-        ):
-            data = read_json(path)
+        for data in self.store.records():
             if data.get("version") != 3:
                 continue  # Keep old artifacts on disk; they cannot be replayed through the new API.
             job = Performance.model_validate(data)
             if job.state not in SETTLED:
                 job.state = "unknown" if job.controls_possible else "cancelled"
                 job.message = "上次运行中断，未自动恢复；请确认机器人状态。"
-                save_model(path, job)
+                self.store.save(job)
             self.current = job
 
     def get(self, job_id: str | None = None) -> Performance | None:
@@ -86,9 +101,7 @@ class PerformanceManager:
                 return self.current.model_copy(deep=True) if self.current else None
             if JOB_ID.fullmatch(job_id) is None:
                 raise ValueError("任务 ID 无效。")
-            return Performance.model_validate(
-                read_json(self.directory / job_id / "performance.json")
-            )
+            return Performance.model_validate(self.store.load(job_id))
 
     def generate(self, data: JsonObject, llm: ModelSettings) -> Performance:
         spec = PoetrySpec.model_validate({key: value for key, value in data.items() if key != "id"})
@@ -96,7 +109,7 @@ class PerformanceManager:
         if not (spec.topic or (spec.kind == "existing" and spec.source_text)):
             raise ValueError("请填写诗词题目、创作主题或原文。")
         with self.lock:
-            if (self.directory / job.id / "performance.json").exists():
+            if self.store.exists(job.id):
                 previous = self.get(job.id)
                 assert previous is not None
                 if previous.spec != spec:
@@ -111,41 +124,56 @@ class PerformanceManager:
             self._launch("generate", llm)
             return job.model_copy(deep=True)
 
-    def audio(self, job_id: str) -> Performance:
-        return self._advance(job_id, "audio", "ready", "synthesizing", "正在合成音频…")
+    def audio(self, job_id: str, request_id: str) -> Performance:
+        return self._advance(job_id, "audio", request_id)
 
-    def play(self, job_id: str) -> Performance:
-        return self._advance(job_id, "play", "audio_ready", "checking", "正在上传并检查机器人…")
+    def play(self, job_id: str, request_id: str) -> Performance:
+        return self._advance(job_id, "play", request_id)
 
-    def _advance(
-        self, job_id: str, stage: Stage, expected: State, state: State, message: str
-    ) -> Performance:
+    def _advance(self, job_id: str, stage: Stage, request_id: str) -> Performance:
+        request = StageRequest(id=request_id)
         with self.lock:
             if self.current is None or self.current.id != job_id:
                 raise ValueError("请使用当前方案继续操作。")
             job = self.current
-            if job.state != expected:
-                if job.state == "generating" or (stage == "play" and job.state == "ready"):
-                    raise ValueError("请先完成前一步。")
+            if request.id in job.requests:
+                if job.requests[request.id] != stage:
+                    raise ValueError("该请求 ID 已用于其他步骤。")
                 return job.model_copy(deep=True)
             self._idle()
+            if job.state not in SETTLED:
+                raise ValueError("已有步骤正在执行，请等待完成或停止。")
+            if job.plan is None or (stage == "play" and not job.audio_ready):
+                raise ValueError("请先完成前一步。")
             load_config(self.config_path)
             if stage == "audio":
-                configured_key()
-            self._update(state=state, message=message)
-            self._launch(stage)
+                configured_key(self.project_root)
+            changes: dict[str, Any] = {
+                "state": "synthesizing" if stage == "audio" else "checking",
+                "message": "正在合成音频…" if stage == "audio" else "正在上传并检查机器人…",
+                "requests": job.requests | {request.id: stage},
+                "controls_possible": False,
+                "actions": {},
+            }
+            self._update(**changes)
+            self._launch(stage, request_id=request.id)
             return self.current.model_copy(deep=True)
+
+    def audio_content(self, job: Performance) -> bytes:
+        return self.store.read_audio(job.id, job.audio_attempt.id if job.audio_attempt else None)
 
     def _idle(self) -> None:
         if self.worker is not None and self.worker.is_alive():
             raise ValueError("已有步骤正在执行，请等待完成或停止。")
 
-    def _launch(self, stage: Stage, llm: ModelSettings | None = None) -> None:
+    def _launch(
+        self, stage: Stage, llm: ModelSettings | None = None, request_id: str | None = None
+    ) -> None:
         assert self.current is not None
         self.cancel_event = threading.Event()
         self.worker = threading.Thread(
             target=self._work,
-            args=(self.current.model_copy(deep=True), stage, llm, self.cancel_event),
+            args=(self.current.model_copy(deep=True), stage, llm, self.cancel_event, request_id),
             name="robot-performance",
             daemon=True,
         )
@@ -171,12 +199,16 @@ class PerformanceManager:
         with self.lock:
             assert self.current is not None
             self.current = Performance.model_validate(self.current.model_dump() | changes)
-            save_model(self.directory / self.current.id / "performance.json", self.current)
+            self.store.save(self.current)
 
     def _work(
-        self, job: Performance, stage: Stage, llm: ModelSettings | None, cancel: threading.Event
+        self,
+        job: Performance,
+        stage: Stage,
+        llm: ModelSettings | None,
+        cancel: threading.Event,
+        request_id: str | None = None,
     ) -> None:
-        directory = self.directory / job.id
         outcome: str | None = None
         detail = ""
         cleanup_warning = ""
@@ -185,14 +217,14 @@ class PerformanceManager:
             if cancel.is_set():
                 raise InterruptedError("任务已取消。")
 
-        def on_event(event: JsonObject) -> None:
+        def on_event(event: ExecutionEvent) -> None:
             nonlocal outcome, detail, cleanup_warning
-            kind, state = event.get("type"), event.get("state")
+            kind, state = event.kind, event.state
             if kind == "job" and state in TERMINAL:
-                outcome, detail = state, event.get("error", "")
+                outcome, detail = state, event.error
             elif kind == "local" and state in {"unknown", "cancelled", "upload_failed"}:
                 outcome = "failed" if state == "upload_failed" else state
-                detail = event.get("error", "")
+                detail = event.error
             elif kind == "local" and state == "cleanup_failed":
                 cleanup_warning = "远端文件清理失败，已保留报告。"
             elif kind == "player":
@@ -202,14 +234,15 @@ class PerformanceManager:
                 )
             elif kind == "segment" and state == "running":
                 assert job.plan is not None
-                index = int(event["id"].rsplit("-", 1)[-1]) - 1
-                self._update(message=f"正在吟诵：{job.plan.lines[index].text}")
+                match = re.fullmatch(r"sentence-(\d+)", event.segment_id)
+                if match and 0 <= (index := int(match[1]) - 1) < len(job.plan.lines):
+                    self._update(message=f"正在吟诵：{job.plan.lines[index].text}")
             elif kind == "action":
                 current = self.get()
                 assert current is not None
                 self._update(
                     actions=current.actions
-                    | {event["action_id"]: ActionProgress(name=event["name"], state=state)}
+                    | {event.action_id: ActionProgress(name=event.name, state=state)}
                 )
 
         try:
@@ -217,31 +250,32 @@ class PerformanceManager:
             config = load_config(self.config_path)
             if stage == "generate":
                 assert llm is not None
-                inventory = transport.inventory(config)
+                capabilities = inventory(config)
                 checkpoint()
-                plan = generate_plan(job.spec, inventory, llm, cancel)
+                plan = generate_plan(job.spec, capabilities, llm, cancel)
                 checkpoint()
-                (directory / "tts-prompt.txt").write_text(
-                    render_prompt(job.spec, plan), encoding="utf-8"
-                )
+                self.store.save_prompt(job.id, render_prompt(job.spec, plan))
                 self._update(plan=plan, state="ready", message="完整方案已生成，请生成音频。")
             elif stage == "audio":
-                assert job.plan is not None
-                audio = synthesize(render_prompt(job.spec, job.plan))
+                assert job.plan is not None and request_id is not None
+                files = self.store.create_attempt(job.id, request_id)
+                audio = synthesize(
+                    render_prompt(job.spec, job.plan), configured_key(self.project_root)
+                )
                 checkpoint()
-                (directory / "audio.wav").write_bytes(audio)
+                self.store.save_audio(files, audio)
                 self._update(state="preparing", message="正在检测实际停顿并准备表演…")
                 task = AutomaticTask(version=2, audio="audio.wav", sequence=job.plan.sequence)
-                save_model(directory / "task.json", task)
-                with tempfile.TemporaryDirectory(prefix="prepare-", dir=directory) as scratch:
+                self.store.save_task(files, task)
+                with tempfile.TemporaryDirectory(prefix="prepare-", dir=files.directory) as scratch:
                     prepared = prepare(
                         task,
-                        directory,
+                        files.directory,
                         config,
-                        directory / "bundle",
+                        files.bundle,
                         Path(scratch),
                         job.id,
-                        directory / "task.timeline.json",
+                        files.timeline,
                     )
                 if prepared.audio.frames / prepared.audio.sample_rate > 120:
                     raise ValueError("生成音频超过 120 秒，未发送给机器人。")
@@ -249,22 +283,31 @@ class PerformanceManager:
                 self._update(
                     state="audio_ready",
                     audio_ready=True,
+                    audio_attempt=StageRequest(id=request_id),
                     message="音频已生成，可试听后下发机器人。",
                 )
             else:
-                prepared = Job.model_validate(read_json(directory / "bundle" / "job.json"))
+                assert request_id is not None
+                source = self.store.files(
+                    job.id, job.audio_attempt.id if job.audio_attempt else None
+                )
+                files = self.store.create_attempt(job.id, request_id)
+                prepared = execution_bundle(
+                    source.bundle, files.bundle, request_id, config.playback
+                )
                 checkpoint()
                 self._update(controls_possible=True)
-                code = run_job(
+                result = run_job(
                     config,
-                    directory / "bundle",
+                    files.bundle,
                     prepared,
-                    directory / "upload.tar",
-                    directory / "report.jsonl",
+                    files.archive,
+                    files.report,
                     cancel=cancel,
                     on_event=on_event,
                 )
-                state = outcome or ("cancelled" if code == 130 else "unknown")
+                state = result.state
+                detail, cleanup_warning = result.error, result.cleanup_warning
                 message = {
                     "succeeded": "吟诗与动作已完成。",
                     "cancelled": "已请求停止，机械回位完成不作推定。",

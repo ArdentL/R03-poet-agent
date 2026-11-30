@@ -5,12 +5,17 @@ from __future__ import annotations
 import bisect
 import math
 import sys
+import warnings
+import wave
 from array import array
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol
 
-from .model import Region
-from .wire import ANALYSIS_RATE, ValidationError
+from contracts import AnalyzedAudio, Region, Timeline
+from contracts.wire import ANALYSIS_RATE, ValidationError, file_sha256, read_json, write_json
+
+from .processing import normalize
 
 ENGINE_VERSION = "webrtcvad-energy-v3"
 
@@ -131,3 +136,55 @@ def automatic_regions(
         start = b
     regions.append(Region(start_ms=edges[start], end_ms=edges[last]))
     return regions
+
+
+def analyze(
+    source: Path,
+    count: int,
+    scratch: Path,
+    timeline_path: Path,
+    *,
+    ffmpeg: str | None = None,
+    manual_regions: list[Region] | None = None,
+) -> AnalyzedAudio:
+    """Normalize and bind a timeline to actual PCM; never access robot configuration."""
+    if not source.is_file():
+        raise ValidationError(f"Audio file not found: {source}")
+    if timeline_path.resolve() == source:
+        raise ValidationError("Timeline output must not overwrite the audio source")
+    normalized = scratch / "normalized.wav"
+    info = normalize(source, normalized, ffmpeg)
+    if info.duration > 3600:
+        raise ValidationError("Audio exceeds one hour")
+    binding = {
+        "version": 2,
+        "audio_sha256": file_sha256(source),
+        "playback_frames": info.frames,
+        "playback_rate": info.sample_rate,
+        "engine": ENGINE_VERSION,
+        "target_count": count,
+    }
+    if manual_regions is not None:
+        warnings.warn(
+            "Version 1 now plays the FULL file, including unselected ranges; segments are control markers only.",
+            stacklevel=2,
+        )
+        regions = manual_regions
+        timeline = Timeline(**binding, regions=regions)
+    else:
+        cached = read_json(timeline_path) if timeline_path.exists() else None
+        if cached is not None and not isinstance(cached, dict):
+            raise ValidationError("Timeline cache must be a JSON object")
+        if cached is not None and all(cached.get(key) == value for key, value in binding.items()):
+            timeline = Timeline.model_validate(cached)
+        else:
+            analysis_wav = scratch / "analysis-16k.wav"
+            normalize(normalized, analysis_wav, ffmpeg, rate=ANALYSIS_RATE)
+            with wave.open(str(analysis_wav), "rb") as stream:
+                pcm = stream.readframes(stream.getnframes())
+            regions = automatic_regions(pcm, count)
+            for region in regions:
+                region.end_ms = min(region.end_ms, info.frames * 1000 // info.sample_rate)
+            timeline = Timeline(**binding, regions=regions)
+    write_json(timeline_path, timeline.model_dump(mode="json"))
+    return AnalyzedAudio(timeline=timeline, normalized=normalized, info=info)

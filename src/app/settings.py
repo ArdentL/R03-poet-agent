@@ -3,12 +3,17 @@
 import ctypes
 import json
 import os
+import re
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from typing import Any
 
-from .llm import ModelSettings, update_config
+from pydantic import ValidationError
+
+from contracts import IntegrationError
+from poetry.llm import ModelConnection, ModelSettings
 
 
 class SettingsError(ValueError):
@@ -94,3 +99,73 @@ class SettingsStore:
                     temporary_path.unlink(missing_ok=True)
             self.config = new_config
             return new_config.model_copy(deep=True)
+
+
+KEY_NAMES = ("DOUBAO_SPEECH_API_KEY", "DOUBAO_AUDIO_API_KEY", "ARK_API_KEY")
+
+
+def configured_key(project_root: Path) -> str:
+    app_dir = project_root
+    env_paths = [app_dir / ".env", app_dir.parent / "sdk" / ".env"]
+    if env_file := os.getenv("POET_AUDIO_ENV_FILE"):
+        env_paths.insert(0, Path(env_file))
+    values: dict[str, str] = {}
+    for path in env_paths:
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as error:
+            raise IntegrationError("无法以 UTF-8 读取音频服务的 .env 配置。") from error
+        for line in lines:
+            name, separator, value = line.strip().removeprefix("export ").partition("=")
+            name = name.strip()
+            if not separator or name not in KEY_NAMES:
+                continue
+            value = value.strip().strip("\"'")
+            if value:
+                values.setdefault(name, value)
+    for name in KEY_NAMES:
+        if key := (os.getenv(name, "").strip() or values.get(name)):
+            if not re.fullmatch(r"[!-~]+", key):
+                raise IntegrationError("音频服务的 API Key 格式无效。")
+            return key
+    raise IntegrationError("请在 .env 中配置豆包语音控制台的 DOUBAO_SPEECH_API_KEY。")
+
+
+def public_config(config: ModelSettings) -> dict[str, Any]:
+    providers = {}
+    for name in ("deepseek", "doubao"):
+        connection = getattr(config, name)
+        providers[name] = connection.model_dump(exclude={"api_key"}) | {
+            "api_ready": bool(connection.api_key)
+        }
+    return {
+        "provider": config.provider,
+        "providers": providers,
+        "api_ready": bool(config.connection.api_key),
+    }
+
+
+def update_config(existing: ModelSettings, payload: dict[str, Any]) -> ModelSettings:
+    provider = payload.get("provider", existing.provider)
+    if provider not in ("deepseek", "doubao"):
+        raise IntegrationError("请选择 DeepSeek 或豆包。")
+    values = getattr(existing, provider).model_dump()
+    for key in ("base_url", "model", "api_key"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if not isinstance(value, str) or any(char in value for char in "\r\n\0"):
+            raise IntegrationError("模型设置格式不正确。")
+        if key != "api_key" or value.strip():
+            values[key] = value.strip()
+    if payload.get("clear_api_key") is True:
+        values["api_key"] = ""
+    try:
+        connection = ModelConnection.model_validate(values)
+    except ValidationError:
+        raise IntegrationError("模型设置格式无效，请检查 API 地址、模型名称和密钥。") from None
+    return ModelSettings.model_validate(
+        existing.model_dump() | {"provider": provider, provider: connection}
+    )

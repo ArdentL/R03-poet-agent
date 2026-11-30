@@ -9,14 +9,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from contracts import IntegrationError
 
 RESPONSE_LIMIT = 1024 * 1024
 HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
-
-
-class IntegrationError(ValueError):
-    """An actionable service error safe to display in the local interface."""
 
 
 class NoApiRedirect(HTTPRedirectHandler):
@@ -88,44 +86,6 @@ class ModelSettings(BaseModel):
     @property
     def connection(self) -> ModelConnection:
         return self.deepseek if self.provider == "deepseek" else self.doubao
-
-
-def public_config(config: ModelSettings) -> dict[str, Any]:
-    providers = {}
-    for name in ("deepseek", "doubao"):
-        connection = getattr(config, name)
-        providers[name] = connection.model_dump(exclude={"api_key"}) | {
-            "api_ready": bool(connection.api_key)
-        }
-    return {
-        "provider": config.provider,
-        "providers": providers,
-        "api_ready": bool(config.connection.api_key),
-    }
-
-
-def update_config(existing: ModelSettings, payload: dict[str, Any]) -> ModelSettings:
-    provider = payload.get("provider", existing.provider)
-    if provider not in ("deepseek", "doubao"):
-        raise IntegrationError("请选择 DeepSeek 或豆包。")
-    values = getattr(existing, provider).model_dump()
-    for key in ("base_url", "model", "api_key"):
-        if key not in payload:
-            continue
-        value = payload[key]
-        if not isinstance(value, str) or any(char in value for char in "\r\n\0"):
-            raise IntegrationError("模型设置格式不正确。")
-        if key != "api_key" or value.strip():
-            values[key] = value.strip()
-    if payload.get("clear_api_key") is True:
-        values["api_key"] = ""
-    try:
-        connection = ModelConnection.model_validate(values)
-    except ValidationError:
-        raise IntegrationError("模型设置格式无效，请检查 API 地址、模型名称和密钥。") from None
-    return ModelSettings.model_validate(
-        existing.model_dump() | {"provider": provider, provider: connection}
-    )
 
 
 def call_model(

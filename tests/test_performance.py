@@ -10,10 +10,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from poet_app.llm import ModelConnection, ModelSettings
-from poet_app.performance import PerformanceManager
-from poet_app.poetry import Poem, PoetrySpec, generate_plan, render_prompt
-from robot_poet.model import BundleAudio, Config, Job, RobotInventory, Segment, save_model
+import _paths  # noqa: F401
+
+from app.performance import PerformanceManager
+from contracts import ExecutionEvent, ExecutionResult, RobotInventory
+from poetry.llm import ModelConnection, ModelSettings
+from poetry.model import Poem, PoetrySpec
+from poetry.planning import generate_plan, render_prompt
+from robot.model import BundleAudio, Config, Job, Segment, save_model
 
 ROBOT = {
     "ssh": {"host": "test-robot"},
@@ -49,13 +53,15 @@ class PerformanceTests(unittest.TestCase):
         self.root = Path(self.folder.name)
         self.config_path = self.root / "robot.json"
         self.config_path.write_text(json.dumps(ROBOT), encoding="utf-8")
-        self.manager = PerformanceManager(self.root / "jobs", self.config_path)
+        self.manager = PerformanceManager(
+            self.root / "jobs", self.config_path, project_root=self.root
+        )
         self.addCleanup(patch.stopall)
         self.addCleanup(self.manager.close)
-        patch("poet_app.performance.configured_key", return_value="test-key").start()
-        patch("poet_app.performance.transport.inventory", return_value=INVENTORY).start()
-        self.llm = patch("poet_app.poetry.call_model", return_value=json.dumps(PLAN)).start()
-        self.audio = patch("poet_app.performance.synthesize", return_value=b"test-wav").start()
+        patch("app.performance.configured_key", return_value="test-key").start()
+        patch("app.performance.inventory", return_value=INVENTORY).start()
+        self.llm = patch("poetry.planning.call_model", return_value=json.dumps(PLAN)).start()
+        self.audio = patch("app.performance.synthesize", return_value=b"test-wav").start()
         self.prepared = Job(
             job_id=REQUEST["id"],
             source_version=2,
@@ -74,7 +80,7 @@ class PerformanceTests(unittest.TestCase):
             save_model(args[3] / "job.json", self.prepared)
             return self.prepared
 
-        patch("poet_app.performance.prepare", side_effect=prepare).start()
+        patch("app.performance.prepare", side_effect=prepare).start()
 
     def finish(self) -> None:
         assert self.manager.worker is not None
@@ -82,48 +88,117 @@ class PerformanceTests(unittest.TestCase):
         self.assertFalse(self.manager.worker.is_alive())
 
     def test_three_stages_call_model_once_and_never_replay(self) -> None:
-        def run(*args: Any, **kwargs: Any) -> int:
+        def run(*args: Any, **kwargs: Any) -> ExecutionResult:
             for event in [
                 {"type": "player", "state": "START"},
                 {"type": "segment", "state": "running", "id": "sentence-0001"},
                 {"type": "action", "state": "ended", "action_id": "test-action", "name": "欢迎"},
                 {"type": "job", "state": "succeeded"},
             ]:
-                kwargs["on_event"](event)
-            return 0
+                kwargs["on_event"](
+                    ExecutionEvent(
+                        kind=event["type"],
+                        state=event["state"],
+                        segment_id=event.get("id", ""),
+                        action_id=event.get("action_id", ""),
+                        name=event.get("name", ""),
+                    )
+                )
+            return ExecutionResult("succeeded", 0)
 
-        with patch("poet_app.performance.run_job", side_effect=run) as execute:
+        with patch("app.performance.run_job", side_effect=run) as execute:
             self.manager.generate(REQUEST, LLM)
             self.finish()
             self.assertEqual(self.manager.get().state, "ready")
             self.audio.assert_not_called()
             execute.assert_not_called()
             with self.assertRaises(ValueError):
-                self.manager.play(REQUEST["id"])
-            self.manager.audio(REQUEST["id"])
+                self.manager.play(REQUEST["id"], "job-" + "c" * 32)
+            self.manager.audio(REQUEST["id"], "job-" + "b" * 32)
             self.finish()
             self.assertEqual(self.manager.get().state, "audio_ready")
             execute.assert_not_called()
-            self.manager.audio(REQUEST["id"])
+            self.manager.audio(REQUEST["id"], "job-" + "b" * 32)
             self.assertEqual(self.audio.call_count, 1)
-            self.manager = PerformanceManager(self.root / "jobs", self.config_path)
-            self.manager.play(REQUEST["id"])
+            self.manager = PerformanceManager(
+                self.root / "jobs", self.config_path, project_root=self.root
+            )
+            self.manager.play(REQUEST["id"], "job-" + "c" * 32)
             self.finish()
             result = self.manager.get()
             self.assertEqual(result.state, "succeeded")
             self.assertEqual(result.actions["test-action"].state, "ended")
-            self.manager.play(REQUEST["id"])
+            self.manager.play(REQUEST["id"], "job-" + "c" * 32)
             self.manager.generate(REQUEST, ModelSettings())
             self.assertEqual(self.llm.call_count, 1)
             self.assertEqual(self.audio.call_count, 1)
             self.assertEqual(execute.call_count, 1)
-            task = json.loads((self.root / "jobs" / result.id / "task.json").read_text())
+            task = json.loads(
+                self.manager.store.files(result.id, result.audio_attempt.id).task.read_text()
+            )
             self.assertEqual(task["sequence"], [{"expression": "微笑", "action": "欢迎"}])
             prompt = self.audio.call_args.args[0]
             self.assertIn("春眠不觉晓。", prompt)
             self.assertIn("温柔舒缓。", prompt)
             self.assertNotIn("微笑", prompt)
             self.assertNotIn("欢迎", prompt)
+
+    def test_explicit_replays_use_unique_jobs_and_reports_without_regeneration(self) -> None:
+        self.manager.generate(REQUEST, LLM)
+        self.finish()
+        self.manager.audio(REQUEST["id"], "job-" + "b" * 32)
+        self.finish()
+        run_ids: list[str] = []
+
+        def run(*args: Any, **kwargs: Any) -> ExecutionResult:
+            run_ids.append(args[2].job_id)
+            with args[4].open("x", encoding="utf-8") as report:
+                report.write("test report")
+            kwargs["on_event"](ExecutionEvent(kind="job", state="succeeded"))
+            return ExecutionResult("succeeded", 0)
+
+        with patch("app.performance.run_job", side_effect=run):
+            for char in ("c", "d"):
+                request_id = "job-" + char * 32
+                self.manager.play(REQUEST["id"], request_id)
+                self.finish()
+                self.assertEqual(self.manager.get().state, "succeeded")
+                self.manager.play(REQUEST["id"], request_id)
+            self.assertEqual(run_ids, ["job-" + "c" * 32, "job-" + "d" * 32])
+        self.assertEqual(self.llm.call_count, 1)
+        self.assertEqual(self.audio.call_count, 1)
+        self.manager.audio(REQUEST["id"], "job-" + "e" * 32)
+        self.finish()
+        self.assertEqual(self.manager.get().state, "audio_ready")
+        self.assertEqual(self.audio.call_count, 2)
+        self.assertEqual(self.llm.call_count, 1)
+
+    def test_running_playback_rejects_new_requests(self) -> None:
+        self.manager.generate(REQUEST, LLM)
+        self.finish()
+        self.manager.audio(REQUEST["id"], "job-" + "b" * 32)
+        self.finish()
+        entered, release = threading.Event(), threading.Event()
+
+        def run(*args: Any, **kwargs: Any) -> ExecutionResult:
+            entered.set()
+            release.wait(timeout=2)
+            kwargs["on_event"](ExecutionEvent(kind="job", state="succeeded"))
+            return ExecutionResult("succeeded", 0)
+
+        with patch("app.performance.run_job", side_effect=run) as execute:
+            try:
+                self.manager.play(REQUEST["id"], "job-" + "c" * 32)
+                self.assertTrue(entered.wait(timeout=2))
+                self.manager.play(REQUEST["id"], "job-" + "c" * 32)
+                with self.assertRaises(ValueError):
+                    self.manager.play(REQUEST["id"], "job-" + "d" * 32)
+                with self.assertRaises(ValueError):
+                    self.manager.audio(REQUEST["id"], "job-" + "e" * 32)
+            finally:
+                release.set()
+                self.finish()
+            self.assertEqual(execute.call_count, 1)
 
     def test_missing_action_is_regenerated_without_fallback(self) -> None:
         missing = PLAN | {"lines": [PLAN["lines"][0] | {"action": None}]}

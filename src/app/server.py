@@ -1,23 +1,18 @@
 """Loopback web application for the poetry workbench."""
 
-import argparse
 import json
-import os
-import secrets
-import sys
-import webbrowser
 from functools import partial
 from hmac import compare_digest
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
-from . import PROJECT_ROOT
-from .llm import IntegrationError, public_config
-from .performance import PerformanceManager
-from .settings import SettingsError, SettingsStore
+from contracts import IntegrationError
+
+from .performance import PerformanceManager, StageRequest
+from .settings import SettingsError, SettingsStore, public_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 PAGES = {
@@ -90,10 +85,9 @@ class PoetryHandler(BaseHTTPRequestHandler):
                     if len(parts) == 4:
                         if parts[3] != "audio" or job is None or not job.audio_ready:
                             raise FileNotFoundError()
-                        audio = self.performances.directory / job.id / "audio.wav"
                         self.respond(
                             HTTPStatus.OK,
-                            audio.read_bytes(),
+                            self.performances.audio_content(job),
                             "audio/wav",
                         )
                         return
@@ -188,53 +182,9 @@ class PoetryHandler(BaseHTTPRequestHandler):
             "play": self.performances.play,
             "cancel": self.performances.cancel,
         }
-        return {"performance": operations[stage](job_id).model_dump(mode="json")}
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="诗词智能体 · 本地诗词朗诵台")
-    parser.add_argument("--port", type=int, default=8747)
-    parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--robot-config", type=Path, default=PROJECT_ROOT / "config" / "robot.json")
-    args = parser.parse_args()
-    default_data = (
-        Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "PoetryDesk"
-        if os.name == "nt"
-        else Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "poetrydesk"
-    )
-    try:
-        store = SettingsStore(args.data_dir or default_data)
-        if args.data_dir is None and not store.path.exists():
-            # Import existing credentials once; new settings contain only model connections.
-            legacy = default_data.with_name("StoryDesk" if os.name == "nt" else "storydesk")
-            if (legacy / store.path.name).exists():
-                store.config = SettingsStore(legacy).get()
-                store.save({})
-        performances = PerformanceManager(
-            PROJECT_ROOT / ".robot-poet" / "performances", args.robot_config
-        )
-        handler = partial(
-            PoetryHandler, store=store, token=secrets.token_urlsafe(32), performances=performances
-        )
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
-    except (OSError, SettingsError) as exc:
-        print(f"诗词智能体启动失败：{exc}", file=sys.stderr)
-        return 1
-
-    with server:
-        url = f"http://127.0.0.1:{server.server_port}"
-        print(f"诗词智能体已启动 · {url}\n关闭此窗口或按 Ctrl+C 可以退出。", flush=True)
-        if not args.no_browser:
-            webbrowser.open(url)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            performances.close()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        if stage == "cancel":
+            job = self.performances.cancel(job_id)
+        else:
+            request = StageRequest.model_validate(data)
+            job = operations[stage](job_id, request.id)
+        return {"performance": job.model_dump(mode="json")}

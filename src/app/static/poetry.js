@@ -35,8 +35,10 @@
     const busy = submitting || active;
     const stale = Boolean(job?.plan && fingerprint !== JSON.stringify(read()));
     byId('generate-plan').disabled = !loaded || busy;
-    byId('generate-audio').disabled = busy || stale || job?.state !== 'ready';
-    byId('play-performance').disabled = busy || stale || job?.state !== 'audio_ready';
+    byId('generate-audio').disabled = busy || stale || !job?.plan;
+    byId('play-performance').disabled = busy || stale || !job?.audio_ready;
+    byId('generate-audio').textContent = job?.audio_ready ? '2. 重新生成音频' : '2. 生成音频';
+    byId('play-performance').textContent = job?.controls_possible ? '3. 再次下发机器人' : '3. 下发机器人';
     byId('cancel-performance').hidden = !active;
     form.querySelectorAll('input, textarea, select').forEach((element) => { element.disabled = busy; });
     byId('poetry-cipai-field').hidden = byId('poetry-form').value !== 'ci';
@@ -73,6 +75,11 @@
     byId('audio-section').hidden = !job.audio_ready;
     if (job.audio_ready) {
       const url = `/api/performances/${job.id}/audio`;
+      const audioVersion = job.audio_attempt?.id || job.id;
+      if (byId('poetry-audio').dataset.version !== audioVersion) {
+        byId('poetry-audio').removeAttribute('src');
+        byId('poetry-audio').dataset.version = audioVersion;
+      }
       if (byId('poetry-audio').getAttribute('src') !== url) byId('poetry-audio').src = url;
       byId('download-audio').href = url;
       byId('download-audio').download = `${job.plan.title.replace(/[<>:"/\\|?*]/g, '_')}-朗诵.wav`;
@@ -110,7 +117,8 @@
     if (stage !== 'generate' && (!job || fingerprint !== JSON.stringify(read()))) return;
     const spec = read();
     const path = stage === 'generate' ? 'performances' : `performances/${job.id}/${stage}`;
-    const data = stage === 'generate' ? { ...spec, id: 'job-' + crypto.randomUUID().replaceAll('-', '') } : {};
+    const requestId = 'job-' + crypto.randomUUID().replaceAll('-', '');
+    const data = stage === 'generate' ? { ...spec, id: requestId } : { id: requestId };
     submitting = true;
     clearTimeout(timer);
     update();
