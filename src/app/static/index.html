@@ -102,9 +102,30 @@
         <button class="button" type="button" id="cancel-performance" hidden>停止当前步骤</button>
       </div>
       <div class="workbench-right">
+        <section class="dialogue-panel" aria-labelledby="dialogue-title">
+          <div class="dialogue-heading">
+            <div><p class="dialogue-kicker">创作过程</p><h2 id="dialogue-title">智能体对话</h2></div>
+            <span class="dialogue-state" id="dialogue-state">等待开始</span>
+          </div>
+          <p class="dialogue-description">从诗意解读到审稿定案，记录每一轮的讨论。</p>
+          <div class="dialogue-scroll" id="dialogue-scroll" tabindex="0" aria-label="可滚动的对话记录">
+            <div class="dialogue-empty" id="dialogue-empty">
+              <span class="dialogue-empty-mark" aria-hidden="true">诗</span>
+              <p>好诗意，值得细细推敲</p>
+              <span>生成方案后，在这里查看解读、点评与修改过程。</span>
+            </div>
+            <div id="dialogue-log" role="log" aria-label="智能体对话记录" aria-live="polite" aria-relevant="additions" aria-atomic="false"></div>
+            <div class="dialogue-pending" id="dialogue-pending" hidden>
+              <span class="dialogue-pulse" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="dialogue-progress"></span>
+            </div>
+          </div>
+          <div class="dialogue-footer"><span>生成 · 校验 · 点评</span><span id="dialogue-count">尚无对话</span></div>
+        </section>
         <section class="draft" aria-labelledby="plan-title">
           <div class="draft-head"><h2 id="plan-title">逐句表演方案</h2></div>
-          <p class="feedback plan-note" id="plan-note">输入题目，一次生成正文、语气、表情和动作。</p>
+          <p class="feedback plan-note" id="plan-note">输入题目，生成正文、语气、表情和动作，点评通过后展示方案。</p>
+          <p class="feedback" id="plan-interpretation" hidden></p>
           <div class="plan-table-wrap" id="plan-table-wrap" hidden>
             <table class="plan-table">
               <thead><tr><th scope="col">正文</th><th scope="col">语气</th><th scope="col">表情</th><th scope="col">动作</th></tr></thead>

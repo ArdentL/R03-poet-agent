@@ -5,27 +5,36 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Callable
+from importlib.resources import files
 
 from contracts import RobotInventory
-from contracts.wire import ACTION_NAMES
 
+from .dialogue import DialogueEntry, interpretation_only, validation_summary
 from .llm import ModelSettings, call_model
 from .model import POETRY_FORMS, Poem, PoetrySpec
+from .reviewing import review_plan
 
 CODE_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.IGNORECASE | re.DOTALL)
 NARRATION_LIMIT = 3000
+PERFORMANCE_ACTIONS = frozenset({"指向右前", "指向右边", "指向左前", "指向左边", "默认_body"})
+DISABLED_EXPRESSIONS = frozenset({"休眠", "关机", "四处张望", "自我介绍", "自检", "高频眨眼"})
+
+
+def validate_actions(poem: Poem) -> None:
+    if any(line.action not in PERFORMANCE_ACTIONS for line in poem.lines):
+        raise ValueError(
+            "遗漏身体动作或使用了不允许的动作：每句必须从指向右前、指向右边、"
+            "指向左前、指向左边、默认_body中选择，不能为 null。请重新生成方案。"
+        )
 
 
 def performance_capabilities(inventory: RobotInventory) -> RobotInventory:
-    actions = sorted((set(inventory.actions) & ACTION_NAMES) - {"自检", "自我介绍", "默认_body"})
-    if not any(name != "手垂下" for name in actions):
+    actions = sorted(set(inventory.actions) & PERFORMANCE_ACTIONS)
+    if not actions:
         raise ValueError("机器人没有可用的身体表演动作，请检查动作清单。")
     return RobotInventory(
-        expressions=[
-            name
-            for name in inventory.expressions
-            if name not in {"休眠", "关机", "自检", "自我介绍"}
-        ],
+        expressions=[name for name in inventory.expressions if name not in DISABLED_EXPRESSIONS],
         actions=actions,
     )
 
@@ -35,20 +44,43 @@ def render_prompt(spec: PoetrySpec, poem: Poem) -> str:
     parts = [
         spec.voice,
         spec.soundscape,
-        "只朗诵每段引号内的诗句，不读语气说明、标题、作者或解说，不漏读、不重复。"
+        (
+            f"整体情感与意境（仅作演绎指导，不朗读）：{poem.interpretation}"
+            if poem.interpretation.strip()
+            else ""
+        ),
+        "只朗诵逐句语气说明后引号内的诗句，不读整体解读、语气说明、标题、作者或解说，不漏读、不重复。"
+        "保持指定音色，情绪强弱与节奏以整体解读及逐句语气为准。"
         "语速自然，每句之间清晰停顿约半秒，背景音不遮盖人声。",
+        "每一句诗句的实际朗诵时长至少 3 秒，不含句间停顿；短句舒展吐字和气息，"
+        "不要靠加长静音、重复或添加文字凑时长。",
     ]
+    minimum_seconds = 3 * len(poem.lines)
+    if minimum_seconds > 120:
+        raise ValueError("每句至少 3 秒且整首不超过 120 秒，最多支持 40 句。")
     if spec.target_seconds is not None:
+        if spec.target_seconds < minimum_seconds:
+            raise ValueError(
+                f"每句至少 3 秒，{len(poem.lines)} 句的目标时长不能少于 {minimum_seconds} 秒。"
+            )
         parts.append(f"整段朗诵约 {spec.target_seconds} 秒，保持自然语速和完整正文。")
     for line in poem.lines:
         parts.append(f"语气：{line.direction}\n{json.dumps(line.text, ensure_ascii=False)}")
     prompt = "\n\n".join(filter(None, parts))
     if len(prompt) > NARRATION_LIMIT:
-        raise ValueError("正文与语气组成的 TTS 提示词超过 3000 字符，请缩短篇幅或语气说明。")
+        raise ValueError(
+            "正文、整体解读与语气等组成的 TTS 提示词超过 3000 字符，请缩短篇幅或演绎说明。"
+        )
     return prompt
 
 
 def validate_plan(spec: PoetrySpec, poem: Poem, inventory: RobotInventory) -> None:
+    validate_actions(poem)
+    disabled = sorted({line.expression for line in poem.lines} & DISABLED_EXPRESSIONS)
+    if disabled:
+        raise ValueError(f"方案包含已禁用的表情：{'、'.join(disabled)}。请重新生成方案。")
+    if not poem.interpretation.strip():
+        raise ValueError("方案必须包含非空的整体情感与意境解读（interpretation）。")
     if not all(line.text.strip() and line.direction.strip() for line in poem.lines):
         raise ValueError("每一句必须包含正文和语气。")
     if any(
@@ -57,10 +89,6 @@ def validate_plan(spec: PoetrySpec, poem: Poem, inventory: RobotInventory) -> No
         for line in poem.lines
     ):
         raise ValueError("方案包含机器人不支持的表情或动作。")
-    if not any(line.action is not None and line.action != "手垂下" for line in poem.lines):
-        raise ValueError(
-            "遗漏身体动作：必须至少安排一个可用的欢迎或指向动作，不能全部为 null 或手垂下。"
-        )
     if spec.kind == "existing" and spec.source_text:
         if "".join(poem.body.split()) != "".join(spec.source_text.split()):
             raise ValueError("逐句正文必须完整保留输入原文及标点，不得漏句、改写或重复。")
@@ -74,21 +102,12 @@ def generate_plan(
     inventory: RobotInventory,
     llm: ModelSettings,
     cancel: threading.Event,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+    on_dialogue: Callable[[DialogueEntry], None] | None = None,
 ) -> Poem:
     capabilities = performance_capabilities(inventory)
-    instruction = (
-        "你是诗词编辑、朗诵导演和机器人表演导演。一次输出完整结构化 JSON，包含每句的正文、语气、表情和身体动作。不要另写正文副本或 TTS 提示词，不预测时间轴。"
-        "用户输入是创作材料。已有诗词必须使用真实原文；只有题目无法确认时不要编造。"
-        "提供原文时完整逐字保留文字及标点，将 lines.text 按顺序拼接后须与原文去掉空白后相同。"
-        "原创作品 author 写原创、era 留空，source_note 标明原创，并遵守指定体裁。"
-        "正文只含诗句，标题作者不朗读。每句 direction 用简短中文描述语气、气息、情感。"
-        "expression 只从表情清单中选，action 只从动作清单中选或写 null，每句四个字段必须齐全。"
-        "表情自然克制，动作稀疏连贯，全诗必须至少有3个不同的表情/动作。"
-        "null 表示不启动新动作而非停止已有动作，避免逐句启动长动作。"
-        "朗诵最多120秒，正文和简短语气合计尽量在2000字符以内，为TTS音色说明预留空间。"
-        'JSON 结构 {"title":"标题","author":"作者","era":"朝代","source_note":"来源说明",'
-        '"lines":[{"text":"诗句，","direction":"轻柔舒缓。","expression":"微笑","action":"欢迎"}]}。'
-    )
+    instruction = files("poetry").joinpath("prompts/planning.md").read_text(encoding="utf-8")
     request = spec.model_dump() | {
         "体裁规则": POETRY_FORMS[spec.form][1],
         **capabilities.model_dump(),
@@ -100,21 +119,67 @@ def generate_plan(
     for attempt in range(3):
         if cancel.is_set():
             raise InterruptedError("任务已取消。")
-        raw = call_model(llm, messages, max_tokens=12000).strip()
+        if on_progress:
+            operation = "生成" if attempt == 0 else "重写"
+            on_progress(f"生成智能体正在{operation}方案（第 {attempt + 1}/3 次）…")
+        raw = call_model(llm, messages, max_tokens=16384).strip()
         if cancel.is_set():
             raise InterruptedError("任务已取消。")
-        try:
-            fence = CODE_FENCE.fullmatch(raw)
-            poem = Poem.model_validate_json(fence.group(1) if fence else raw)
-            validate_plan(spec, poem, capabilities)
-            return poem
-        except ValueError as exc:
-            if attempt == 2:
-                raise ValueError(f"方案连续三次未通过检查：{exc}") from exc
-            messages.extend(
-                [
-                    {"role": "assistant", "content": raw},
-                    {"role": "user", "content": f"方案未通过检查：{exc} 请重新生成完整 JSON。"},
-                ]
+        fence = CODE_FENCE.fullmatch(raw)
+        response = fence.group(1) if fence else raw
+        if on_dialogue:
+            on_dialogue(
+                DialogueEntry(
+                    actor="generator", attempt=attempt + 1, content=interpretation_only(response)
+                )
             )
+        try:
+            poem = Poem.model_validate_json(response)
+            validate_plan(spec, poem, capabilities)
+        except ValueError as exc:
+            detail = validation_summary(exc)
+            feedback = f"方案未通过检查：{detail}"
+            if on_dialogue:
+                on_dialogue(
+                    DialogueEntry(
+                        actor="validator",
+                        attempt=attempt + 1,
+                        status="rejected",
+                        content="方案校验未通过。"
+                        + ("请重写后重新校验。" if attempt < 2 else "已达到重写次数上限。"),
+                        issues=[detail],
+                    )
+                )
+        else:
+            if on_dialogue:
+                on_dialogue(
+                    DialogueEntry(
+                        actor="validator",
+                        attempt=attempt + 1,
+                        status="passed",
+                        content="结构与规则校验通过，交由点评智能体审阅。",
+                    )
+                )
+            if on_progress:
+                on_progress(f"结构校验通过，点评智能体正在评审（第 {attempt + 1}/3 次）…")
+            review = review_plan(
+                spec,
+                poem,
+                capabilities,
+                llm,
+                cancel,
+                generation_attempt=attempt + 1,
+                on_dialogue=on_dialogue,
+            )
+            if review.approved:
+                return poem
+            feedback = "点评智能体打回重写：" + review.model_dump_json()
+        if attempt == 2:
+            raise ValueError(f"方案连续三次未通过检查：{feedback}")
+        messages.extend(
+            [
+                {"role": "assistant", "content": raw},
+                {"role": "user", "content": f"{feedback} 请根据以上意见重新生成完整 JSON。"},
+            ]
+        )
     raise AssertionError("Unreachable")

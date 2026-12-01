@@ -166,7 +166,7 @@ def analyze(
     }
     if manual_regions is not None:
         warnings.warn(
-            "Version 1 now plays the FULL file, including unselected ranges; segments are control markers only.",
+            "Version 1 preserves the FULL file across sentence sessions; cuts use gaps between regions.",
             stacklevel=2,
         )
         regions = manual_regions

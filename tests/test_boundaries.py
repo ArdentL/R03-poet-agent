@@ -20,6 +20,7 @@ import _paths  # noqa: F401
 from app.performance import Performance, PerformanceManager, StageRequest
 from app.server import PoetryHandler
 from app.settings import SettingsStore
+from poetry.dialogue import DialogueEntry
 from poetry.model import PoetrySpec
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -113,6 +114,36 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data), {"performance": None})
         self.assertEqual(self.request("/", headers={"Host": "untrusted.example"})[0], 403)
+
+    def test_dialogue_api_preserves_rejected_drafts_after_restart(self) -> None:
+        job = Performance(
+            id="job-" + "e" * 32,
+            spec=PoetrySpec(topic="春晓"),
+            state="failed",
+            dialogue=[
+                DialogueEntry(actor="generator", attempt=1, content="清新舒展。"),
+                DialogueEntry(
+                    actor="validator",
+                    attempt=1,
+                    status="rejected",
+                    content="方案未通过校验。",
+                    issues=["缺少身体动作。"],
+                ),
+            ],
+        )
+        self.manager.store.save(job)
+        restored = PerformanceManager(
+            self.root / "jobs", self.root / "robot.json", project_root=self.root
+        )
+        self.addCleanup(restored.close)
+        self.manager.current = restored.get()
+        status, raw = self.request(
+            "/api/performances", headers={"Cookie": "poetry_token=test-session"}
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(raw)["performance"]
+        self.assertEqual(data["dialogue"], [entry.model_dump() for entry in job.dialogue])
+        self.assertNotIn("system", raw.decode())
 
     def test_settings_api_retains_token_checks_and_does_not_expose_keys(self) -> None:
         body = json.dumps({"api_key": "test-private-key"}).encode()

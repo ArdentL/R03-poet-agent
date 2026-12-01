@@ -70,6 +70,13 @@ class Poem(Model):
     author: str = Field(max_length=200)
     era: str = Field(max_length=200)
     source_note: str = Field(max_length=1200)
+    # Older saved plans have no interpretation; new generation requires it in validate_plan.
+    interpretation: str = Field(
+        default="",
+        max_length=600,
+        pattern=r"^[^\x00-\x1f\x7f]*$",
+        description="全诗的情感基调、意境与情绪推进，作为朗诵演绎指导，不朗读。",
+    )
     lines: list[PoetryLine] = Field(min_length=1, max_length=200)
 
     @property

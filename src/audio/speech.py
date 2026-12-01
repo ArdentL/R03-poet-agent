@@ -5,6 +5,7 @@ import json
 import re
 import wave
 from http.client import HTTPException
+from importlib.resources import files
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -18,6 +19,10 @@ ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/create"
 MODEL = "seed-audio-1.0"
 PROMPT_LIMIT = 3000
 RESPONSE_LIMIT = 16 * 1024 * 1024
+REFERENCE_AUDIO = "references/speaker1_system_ready.wav"
+REFERENCE_INSTRUCTION = (
+    "参考 @音频1 的音色朗诵；仅参考音色，不朗读参考音频内容。朗诵内容、情感与节奏遵循以下要求：\n\n"
+)
 
 
 class NoApiRedirect(HTTPRedirectHandler):
@@ -28,12 +33,18 @@ class NoApiRedirect(HTTPRedirectHandler):
 
 
 def synthesize(prompt: str, api_key: str) -> bytes:
-    if not prompt.strip() or len(prompt) > PROMPT_LIMIT:
-        raise ValueError(f"音频提示词须为 1 到 {PROMPT_LIMIT} 个字符。")
+    if not prompt.strip() or len(REFERENCE_INSTRUCTION) + len(prompt) > PROMPT_LIMIT:
+        raise ValueError(f"音频提示词（含默认参考音色说明）须为 1 到 {PROMPT_LIMIT} 个字符。")
+    try:
+        reference_audio = files("audio").joinpath(REFERENCE_AUDIO).read_bytes()
+    except OSError:
+        raise IntegrationError("无法读取默认参考音频，请重新安装项目后重试。") from None
     payload = {
         "model": MODEL,
-        "text_prompt": prompt,
+        "text_prompt": REFERENCE_INSTRUCTION + prompt,
+        "references": [{"audio_data": base64.b64encode(reference_audio).decode("ascii")}],
         "audio_config": {"format": "wav", "sample_rate": 24000},
+        "speech_rate": -25,
     }
     request = Request(
         ENDPOINT,

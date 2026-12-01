@@ -145,10 +145,63 @@ class SpeechTests(unittest.TestCase):
             json.loads(request.data),
             {
                 "model": "seed-audio-1.0",
-                "text_prompt": "春眠不觉晓。",
+                "text_prompt": speech.REFERENCE_INSTRUCTION + "春眠不觉晓。",
+                "references": [
+                    {
+                        "audio_data": base64.b64encode(
+                            (Path(speech.__file__).parent / speech.REFERENCE_AUDIO).read_bytes()
+                        ).decode("ascii")
+                    }
+                ],
                 "audio_config": {"format": "wav", "sample_rate": 24000},
             },
         )
+
+    def test_default_reference_is_valid_wav_within_service_limits(self) -> None:
+        audio = (Path(speech.__file__).parent / speech.REFERENCE_AUDIO).read_bytes()
+        self.assertLessEqual(len(audio), 10 * 1024 * 1024)
+        with wave.open(io.BytesIO(audio), "rb") as reference:
+            self.assertEqual(reference.getparams()[:3], (1, 2, 24000))
+            self.assertGreater(reference.getnframes(), 0)
+            self.assertLessEqual(reference.getnframes() / reference.getframerate(), 30)
+            self.assertEqual(
+                len(reference.readframes(reference.getnframes())), reference.getnframes() * 2
+            )
+        self.assertIn("@音频1", speech.REFERENCE_INSTRUCTION)
+
+    def test_reference_audio_is_loaded_independently_of_working_directory(self) -> None:
+        previous = Path.cwd()
+        try:
+            os.chdir(self.folder.name)
+            audio = wav_fixture(struct.pack("<h", 1200))
+            self.assertEqual(self.synthesize_response(audio), audio)
+        finally:
+            os.chdir(previous)
+
+    def test_missing_default_reference_stops_before_network_request(self) -> None:
+        with (
+            patch.object(speech, "files") as resources,
+            patch.object(speech, "build_opener") as opener,
+        ):
+            resources.return_value.joinpath.return_value.read_bytes.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(IntegrationError, "默认参考音频"):
+                speech.synthesize("春眠不觉晓。", "test-key")
+            opener.assert_not_called()
+
+    def test_prompt_limit_includes_reference_instruction(self) -> None:
+        maximum = speech.PROMPT_LIMIT - len(speech.REFERENCE_INSTRUCTION)
+        audio = wav_fixture(struct.pack("<h", 1200))
+        response = io.BytesIO(json.dumps({"audio": base64.b64encode(audio).decode()}).encode())
+        with patch.object(speech, "build_opener") as opener:
+            opener.return_value.open.return_value = response
+            self.assertEqual(speech.synthesize("诗" * maximum, "test-key"), audio)
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(len(json.loads(request.data)["text_prompt"]), speech.PROMPT_LIMIT)
+            opener.reset_mock()
+            for prompt in ("诗" * (maximum + 1), "", "   "):
+                with self.subTest(length=len(prompt)), self.assertRaisesRegex(ValueError, "3000"):
+                    speech.synthesize(prompt, "test-key")
+            opener.assert_not_called()
 
     def synthesize_response(self, audio: bytes) -> bytes:
         self.configure("DOUBAO_SPEECH_API_KEY=test-key\n")

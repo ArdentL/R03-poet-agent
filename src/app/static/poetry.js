@@ -15,6 +15,105 @@
   let timer;
   let renderedPlan = '';
   let fingerprint = '';
+  let dialogueJob = '';
+  let dialogueCount = 0;
+  let dialogueAttempt = 0;
+  const speakers = {
+    user: { name: '你', icon: ['M20 21v-2a7 7 0 0 0-14 0v2', 'M17 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0'] },
+    generator: { name: '生成智能体', icon: ['m15 4 5 5-10 10-6 1 1-6L15 4Z', 'm12 7 5 5', 'M4 23h16'] },
+    reviewer: { name: '点评智能体', icon: ['M5 3h14v18H5z', 'M9 7h6', 'M9 11h6', 'm9 16 2 2 4-4'] },
+    validator: { name: '方案校验', icon: ['M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z', 'm8 12 3 3 5-6'] },
+  };
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function messageNode(entry) {
+    const speaker = speakers[entry.actor];
+    const row = element('article', `chat-message chat-${entry.actor}`);
+    const avatar = element('span', 'chat-avatar');
+    avatar.setAttribute('aria-hidden', 'true');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 26 26');
+    speaker.icon.forEach((shape) => {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', shape);
+      svg.append(path);
+    });
+    avatar.append(svg);
+    const body = element('div', 'chat-body');
+    const meta = element('div', 'chat-meta');
+    meta.append(element('strong', '', speaker.name));
+    const badges = { passed: '通过', rejected: '未通过', invalid: '格式未通过' };
+    if (entry.actor === 'generator') meta.append(element('span', 'chat-caption', '整体解读'));
+    if (entry.status !== 'complete') {
+      const label = entry.actor === 'reviewer' && entry.status === 'rejected' ? '打回重写' : badges[entry.status];
+      meta.append(element('span', `chat-badge badge-${entry.status}`, label));
+    }
+    const bubble = element('div', 'chat-bubble');
+    bubble.append(element('p', '', entry.content || '本次未返回可展示的整体解读。'));
+    if (entry.issues?.length) {
+      const issues = element('ul', 'chat-issues');
+      entry.issues.forEach((issue) => issues.append(element('li', '', issue)));
+      bubble.append(issues);
+    }
+    body.append(meta, bubble);
+    row.append(avatar, body);
+    return row;
+  }
+
+  function showDialogue(value) {
+    const viewport = byId('dialogue-scroll');
+    const log = byId('dialogue-log');
+    const entries = value?.dialogue || [];
+    const changedJob = dialogueJob !== (value?.id || '');
+    const follow = changedJob || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80;
+    let changed = changedJob || entries.length !== dialogueCount;
+    if (changedJob || entries.length < dialogueCount) {
+      dialogueJob = value?.id || '';
+      dialogueCount = 0;
+      dialogueAttempt = 0;
+      log.replaceChildren();
+      if (value) {
+        const spec = value.spec;
+        const text = [
+          spec.kind === 'original' ? `请围绕「${spec.topic}」创作诗词与朗诵方案。` : `请为${spec.topic ? `《${spec.topic}》` : '以下诗词'}安排朗诵。`,
+          spec.source_text ? `原文：\n${spec.source_text}` : '',
+          spec.requirements ? `补充要求：${spec.requirements}` : '',
+        ].filter(Boolean).join('\n\n');
+        log.append(messageNode({ actor: 'user', status: 'complete', content: text }));
+      }
+    }
+    entries.slice(dialogueCount).forEach((entry) => {
+      if (entry.attempt !== dialogueAttempt) {
+        dialogueAttempt = entry.attempt;
+        log.append(element('p', 'chat-round', `第 ${entry.attempt} 版 · ${entry.attempt === 1 ? '初稿' : '重写'}`));
+      }
+      log.append(messageNode(entry));
+    });
+    dialogueCount = entries.length;
+    byId('dialogue-empty').hidden = Boolean(value);
+    const active = value?.state === 'generating';
+    const pending = byId('dialogue-pending');
+    const progress = byId('dialogue-progress');
+    changed ||= pending.hidden === active || (active && progress.textContent !== value.message);
+    pending.hidden = !active;
+    progress.textContent = active ? value.message : '';
+    const badge = byId('dialogue-state');
+    badge.textContent = active ? '讨论中' : value?.plan ? '已定案' : value ? '已停止' : '等待开始';
+    badge.classList.toggle('is-live', active);
+    byId('dialogue-count').textContent = value ? `${entries.length + 1} 条记录` : '尚无对话';
+    if (value && !entries.length && !active) {
+      byId('dialogue-empty').hidden = false;
+      byId('dialogue-empty').querySelector('p').textContent = '此任务尚未保存对话记录';
+      byId('dialogue-empty').querySelector('span:last-child').textContent = '后续生成的方案会在这里记录讨论过程。';
+    }
+    if (changed && follow) viewport.scrollTop = viewport.scrollHeight;
+  }
 
   function read() {
     const data = Object.fromEntries(Object.entries(fields).map(([key, id]) => [key, byId(id).value.trim()]));
@@ -50,6 +149,15 @@
 
   function show(value) {
     job = value;
+    showDialogue(job);
+    if (!job?.plan) {
+      renderedPlan = '';
+      byId('plan-title').textContent = '逐句表演方案';
+      byId('plan-note').textContent = '通过校验与点评后，完整方案将在这里展示。';
+      byId('plan-table-wrap').hidden = true;
+      byId('plan-lines').replaceChildren();
+      byId('plan-interpretation').hidden = true;
+    }
     if (!job) { update(); return; }
     feedback(byId('performance-feedback'), job.message, ['failed', 'unknown'].includes(job.state));
     const view = JSON.stringify([job.id, job.plan]);
@@ -58,6 +166,8 @@
       const plan = job.plan;
       byId('plan-title').textContent = plan.title;
       byId('plan-note').textContent = [plan.era, plan.author, plan.source_note].filter(Boolean).join(' · ');
+      byId('plan-interpretation').textContent = plan.interpretation ? `整体情感与意境：${plan.interpretation}` : '';
+      byId('plan-interpretation').hidden = !plan.interpretation;
       byId('plan-lines').replaceChildren(...plan.lines.map((line) => {
         const row = document.createElement('tr');
         [line.text, line.direction, line.expression, line.action || '延续当前动作'].forEach((text) => {

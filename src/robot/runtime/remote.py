@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Robot-side full-audio Audio2Face executor; no model deployment and no audio_play."""
+"""Robot-side sentence-by-sentence Audio2Face executor with completion barriers."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 try:
     from contracts.wire import (
@@ -190,17 +190,9 @@ class PendingRequest:
         return True
 
 
-@dataclass
-class ActionState:
-    action_id: str
-    name: str
-    deadline: float
-    state: Literal["requested", "started", "ended", "interrupted"] = "requested"
-    started: bool = False
-
-
-class TimelineDriver(Protocol):
+class SentenceDriver(Protocol):
     player_start: float | None
+    player_end: float | None
     active_action: str | None
     current_expression: str | None
 
@@ -209,197 +201,123 @@ class TimelineDriver(Protocol):
     ) -> ServiceFuture: ...
 
 
-class TimelineRunner:
-    """All service futures are polled; the same pump keeps feeding audio and observing events."""
+class SentenceRunner:
+    """One sentence owns all three channels until their real END events arrive."""
 
-    def __init__(self, driver: TimelineDriver, job: JsonObject) -> None:
-        self.driver, self.job = driver, job
-        self.options = job["playback"]
+    def __init__(self, driver: SentenceDriver, job: JsonObject, segment: JsonObject) -> None:
+        self.driver, self.options, self.segment = driver, job["playback"], segment
         self.expression_pending: PendingRequest | None = None
         self.action_pending: PendingRequest | None = None
-        self.expression_index = self.action_index = 0
-        self.expressions = job["segments"]
-        self.actions = [s for s in job["segments"] if s.get("action") is not None]
-        self.current_action: ActionState | None = None
-        self.action_records: dict[str, ActionState] = {}
+        self.dispatched = False
+        self.expression_started = self.expression_ended = False
+        self.action_started = False
+        self.action_ended = segment.get("action") is None
+        self.action_id = job["job_id"] + "/action/" + segment["id"]
+        self.expression_id = job["job_id"] + "/expression/" + segment["id"]
+        self.deadline = 0.0
 
-    def request(
-        self,
-        kind: str,
-        command: str,
-        strings: Sequence[str],
-        ints: Sequence[int] = (),
-        segment: JsonObject | None = None,
-    ) -> PendingRequest:
-        return PendingRequest(
-            kind,
-            self.driver.begin_call(command, strings, ints),
-            time.monotonic() + self.options["service_timeout"],
-            segment,
-        )
-
-    def start_action(self, segment: JsonObject) -> None:
-        action_id = self.job["job_id"] + "/action/" + segment["id"]
-        record = ActionState(
-            action_id, segment["action"], time.monotonic() + self.options["action_timeout"]
-        )
-        self.current_action = record
-        self.action_records[action_id] = record
-        # Set before sending: cancellation must STOP even if the start response is lost.
-        self.driver.active_action = action_id
-        self.action_pending = self.request(
-            "action_start", "servo_action", (action_id, segment["action"]), (1,), segment
-        )
-        emit("action", action_id=action_id, name=segment["action"], state="requested")
-
-    def on_action(self, action_id: str, status: int) -> None:
-        record = self.action_records.get(action_id)
-        if record is None or record is not self.current_action or record.state == "interrupted":
-            return  # Late status from a replaced action cannot finish the current one.
-        if record.state == "ended":
+    def on_expression(self, name: str, status: int) -> None:
+        if not self.dispatched or name != self.segment["expression"] or self.expression_ended:
             return
         if status == 1:
-            record.started = True
-            record.state = "started"
+            self.expression_started = True
         elif status == 4:
-            if not record.started:
+            # The expression protocol has a name, but no request ID. An END before
+            # our START cannot establish completion of this sentence.
+            if not self.expression_started:
+                return
+            self.expression_ended = True
+        else:
+            return
+        emit(
+            "expression",
+            id=self.segment["id"],
+            name=name,
+            status=status,
+            state="ended" if self.expression_ended else "started",
+        )
+
+    def on_action(self, action_id: str, status: int) -> None:
+        if not self.dispatched or action_id != self.action_id or self.action_ended:
+            return
+        if status == 1:
+            self.action_started = True
+        elif status == 4:
+            if not self.action_started:
                 raise OutcomeUnknown(f"{action_id}: END without START")
-            record.state = "ended"
+            self.action_ended = True
             self.driver.active_action = None
         elif status == 5:
-            emit("action", action_id=action_id, name=record.name, state="failed", status=status)
+            emit("action", action_id=action_id, name=self.segment["action"], state="failed")
             raise RuntimeError(f"{action_id}: servo FAIL")
         else:
             return
-        emit("action", action_id=action_id, name=record.name, state=record.state, status=status)
-
-    def due(
-        self, entries: list[JsonObject], index: int, origin: float, offset: int, now: float
-    ) -> bool:
-        if index >= len(entries):
-            return False
-        boundary = origin + max(0, (entries[index]["start_ms"] + offset) / 1000)
-        if now < boundary:
-            return False
-        if index + 1 < len(entries):
-            following = origin + max(0, (entries[index + 1]["start_ms"] + offset) / 1000)
-            if now >= following:
-                raise OutcomeUnknown("Missed control boundary; expired controls will not be queued")
-        return True
+        emit(
+            "action",
+            action_id=action_id,
+            name=self.segment["action"],
+            status=status,
+            state="ended" if self.action_ended else "started",
+        )
 
     def pump(self) -> None:
         now = time.monotonic()
-        if self.expression_pending and self.expression_pending.accepted():
-            segment = self.expression_pending.segment
-            assert segment is not None
-            emit(
+        if not self.dispatched and self.driver.player_start is not None:
+            self.dispatched = True
+            self.deadline = now + self.options["action_timeout"]
+            self.driver.current_expression = self.segment["expression"]
+            # No interrupt_level: the preceding sentence has already completed.
+            strings = (self.expression_id, self.segment["expression"], "", "", "", "", "", "")
+            self.expression_pending = PendingRequest(
                 "expression",
-                id=segment["id"],
-                name=segment["expression"],
-                accepted=True,
-                completed=False,
+                self.driver.begin_call("head_command", strings),
+                now + self.options["service_timeout"],
             )
-            self.expression_pending = None
-        if self.action_pending and self.action_pending.accepted():
-            pending, self.action_pending = self.action_pending, None
-            if pending.kind == "action_stop":
-                old = self.current_action
-                assert old is not None
-                old.state = "interrupted"
+            if self.segment.get("action") is not None:
+                self.driver.active_action = self.action_id
+                self.action_pending = PendingRequest(
+                    "action_start",
+                    self.driver.begin_call(
+                        "servo_action", (self.action_id, self.segment["action"]), (1,)
+                    ),
+                    now + self.options["service_timeout"],
+                )
                 emit(
                     "action",
-                    action_id=old.action_id,
-                    name=old.name,
-                    state="interrupted",
-                    stop_accepted=True,
-                    mechanical_return_confirmed=False,
+                    action_id=self.action_id,
+                    name=self.segment["action"],
+                    state="requested",
                 )
-                self.driver.active_action = None
-                # Do not launch a target whose next action boundary already arrived.
-                origin = self.driver.player_start
-                if self.action_index < len(self.actions):
-                    assert origin is not None
-                    limit = origin + max(
-                        0,
-                        (
-                            self.actions[self.action_index]["start_ms"]
-                            + self.options["action_offset_ms"]
-                        )
-                        / 1000,
-                    )
-                    if now >= limit:
-                        raise OutcomeUnknown(
-                            "STOP completed after next action boundary; expired action skipped"
-                        )
-                assert pending.segment is not None
-                self.start_action(pending.segment)
-            else:
-                assert self.current_action is not None
-                emit("action_request", action_id=self.current_action.action_id, accepted=True)
-        if self.current_action and self.current_action.state not in ("ended", "interrupted"):
-            if now >= self.current_action.deadline:
-                raise OutcomeUnknown("Body action timed out waiting for START/END")
-        origin = self.driver.player_start
-        if origin is None:
-            return
-        if self.due(
-            self.expressions,
-            self.expression_index,
-            origin,
-            self.options["expression_offset_ms"],
-            now,
-        ):
-            if self.expression_pending:
-                raise OutcomeUnknown("Previous expression request unresolved at next boundary")
-            segment = self.expressions[self.expression_index]
-            self.expression_index += 1
-            self.driver.current_expression = segment["expression"]
-            strings = (
-                self.job["job_id"] + "/" + segment["id"],
-                segment["expression"],
-                "",
-                "",
-                "",
-                "",
-                "LOCAL",
-                "",
-            )
-            self.expression_pending = self.request(
-                "expression", "head_command", strings, segment=segment
-            )
-            emit(
-                "segment",
-                id=segment["id"],
-                state="running",
-                timeline_ms=segment["start_ms"],
-                timing="player_START",
-            )
-        if self.due(self.actions, self.action_index, origin, self.options["action_offset_ms"], now):
-            if self.action_pending:
-                raise OutcomeUnknown(
-                    "STOP/start request unresolved at next action boundary; no queued replay"
-                )
-            segment = self.actions[self.action_index]
-            self.action_index += 1
-            if self.current_action and self.current_action.state != "ended":
-                self.action_pending = self.request(
-                    "action_stop",
-                    "servo_action",
-                    (self.current_action.action_id, self.current_action.name),
-                    (2,),
-                    segment,
-                )
-            else:
-                self.start_action(segment)
+            emit("segment", id=self.segment["id"], state="running", timing="sentence_player_START")
+        if self.expression_pending and self.expression_pending.accepted():
+            self.expression_pending = None
+        if self.action_pending and self.action_pending.accepted():
+            self.action_pending = None
+            emit("action_request", action_id=self.action_id, accepted=True)
+        if self.dispatched and now >= self.deadline:
+            if not self.expression_ended or not self.action_ended:
+                raise OutcomeUnknown("Sentence timed out waiting for expression/body START and END")
 
     def finished(self) -> bool:
         return (
-            self.expression_index == len(self.expressions)
-            and self.action_index == len(self.actions)
+            self.dispatched
+            and self.driver.player_end is not None
+            and self.expression_ended
+            and self.action_ended
             and self.expression_pending is None
             and self.action_pending is None
-            and (self.current_action is None or self.current_action.state == "ended")
         )
+
+
+def sentence_ranges(job: JsonObject) -> list[tuple[JsonObject, int, int]]:
+    """Partition every PCM frame once; cuts fall in the observed inter-sentence gaps."""
+    segments = job["segments"]
+    boundaries = [0]
+    for previous, following in zip(segments, segments[1:]):
+        midpoint_ms = (previous["end_ms"] + following["start_ms"]) / 2
+        boundaries.append(int(midpoint_ms * PLAYBACK_RATE / 1000))
+    boundaries.append(job["audio"]["frames"])
+    return [(segment, boundaries[i], boundaries[i + 1]) for i, segment in enumerate(segments)]
 
 
 class RosDriver:
@@ -417,7 +335,7 @@ class RosDriver:
         self.current_expression: str | None = None
         self.player_start: float | None = None
         self.player_end: float | None = None
-        self.runner: TimelineRunner | None = None
+        self.runner: SentenceRunner | None = None
         self.node: Any = None
         self.frame_index = 0
         self.monitoring = False
@@ -442,16 +360,11 @@ class RosDriver:
             raise
 
     def on_event(self, message: Any) -> None:
-        if (
-            message.msg_type == "expression_status"
-            and message.expr_expression == self.current_expression
-        ):
-            emit(
-                "expression_status",
-                expression=message.expr_expression,
-                status=int(message.expr_status),
-            )
-        elif message.msg_type == "servo_status" and self.runner:
+        if self.runner is None:
+            return
+        if message.msg_type == "expression_status":
+            self.runner.on_expression(message.expr_expression, int(message.expr_status))
+        elif message.msg_type == "servo_status":
             self.runner.on_action(message.action_id, int(message.status))
 
     def on_player(self, message: Any) -> None:
@@ -554,59 +467,69 @@ class RosDriver:
         self.frame_index += 1
 
     def play_sequence(self, job: JsonObject, directory: Path) -> None:
-        self.runner = TimelineRunner(self, job)
-        self.active_session = job["job_id"] + "/dialogue"
+        if self.options["expression_offset_ms"] or self.options["action_offset_ms"]:
+            raise ValidationError("Sentence playback requires expression/action offsets to be zero")
         self.monitoring = True
-        sent_at = time.monotonic()
-        duration = job["audio"]["frames"] / PLAYBACK_RATE
-
-        def pump(seconds: float = 0) -> None:
-            self.tick(seconds)
-            self.runner.pump()
-            now = time.monotonic()
-            if self.player_start is None and now - sent_at >= self.options["start_timeout"]:
-                raise OutcomeUnknown("Player START timeout; no replay")
-            if self.player_start is not None and self.player_end is None:
-                if now >= self.player_start + duration + self.options["end_timeout"]:
-                    raise OutcomeUnknown("Player END timeout; no replay")
-
-        def wait_until(deadline: float) -> None:
-            while time.monotonic() < deadline:
-                pump(min(0.01, max(0, deadline - time.monotonic())))
-
-        self.send(self.Dialogue.FREME_START)
-        emit(
-            "audio",
-            state="submitted",
-            dialogue_id=self.active_session,
-            frames=job["audio"]["frames"],
-            sample_rate=PLAYBACK_RATE,
-            continuous=True,
-        )
         with wave.open(str(directory / "audio.wav"), "rb") as stream:
-            chunk_frames = max(1, PLAYBACK_RATE * CHUNK_MS // 1000)
-            while True:
-                data = stream.readframes(chunk_frames)
-                if not data:
-                    break
-                if self.player_end is not None:
-                    raise OutcomeUnknown("Player END before full input was sent")
-                self.send(self.Dialogue.FREME_PROCESSING, data)
-                wait_until(time.monotonic() + SEND_INTERVAL_SECONDS)
-                pump()
-        self.send(self.Dialogue.FREME_END)
-        # No estimated completion: only the matching player's END can finish audio.
-        while self.player_end is None or not self.runner.finished():
-            pump(0.01)
-        for segment in job["segments"]:
-            emit(
-                "segment",
-                id=segment["id"],
-                state="succeeded",
-                audio_completion="player_END",
-                expression_completion="accepted",
-            )
-        self.active_session = None
+            for segment, first, last in sentence_ranges(job):
+                self.control.check()
+                self.active_session = job["job_id"] + "/dialogue/" + segment["id"]
+                self.player_start = self.player_end = None
+                self.frame_index = 0
+                self.runner = SentenceRunner(self, job, segment)
+                sent_at = time.monotonic()
+                duration = (last - first) / PLAYBACK_RATE
+
+                def pump(seconds: float = 0) -> None:
+                    self.tick(seconds)
+                    assert self.runner is not None
+                    self.runner.pump()
+                    now = time.monotonic()
+                    if self.player_start is None and now - sent_at >= self.options["start_timeout"]:
+                        raise OutcomeUnknown("Sentence player START timeout; no replay")
+                    if self.player_start is not None and self.player_end is None:
+                        if now >= self.player_start + duration + self.options["end_timeout"]:
+                            raise OutcomeUnknown("Sentence player END timeout; no replay")
+
+                self.send(self.Dialogue.FREME_START)
+                emit(
+                    "audio",
+                    state="submitted",
+                    dialogue_id=self.active_session,
+                    frames=last - first,
+                    sample_rate=PLAYBACK_RATE,
+                    continuous=False,
+                    id=segment["id"],
+                )
+                stream.setpos(first)
+                remaining = last - first
+                chunk_frames = max(1, PLAYBACK_RATE * CHUNK_MS // 1000)
+                while remaining:
+                    data = stream.readframes(min(chunk_frames, remaining))
+                    if not data:
+                        raise ValidationError("Truncated sentence PCM")
+                    if self.player_end is not None:
+                        raise OutcomeUnknown("Sentence player END before full input was sent")
+                    self.send(self.Dialogue.FREME_PROCESSING, data)
+                    remaining -= len(data) // 2
+                    deadline = time.monotonic() + SEND_INTERVAL_SECONDS
+                    while time.monotonic() < deadline:
+                        pump(min(0.01, max(0, deadline - time.monotonic())))
+                    pump()
+                self.send(self.Dialogue.FREME_END)
+                while not self.runner.finished():
+                    pump(0.01)
+                emit(
+                    "segment",
+                    id=segment["id"],
+                    state="succeeded",
+                    audio_completion="player_END",
+                    expression_completion="expression_END",
+                    body_completion="servo_END" if segment.get("action") else "not_requested",
+                )
+                self.runner = None
+                self.active_session = None
+                self.current_expression = None
         self.monitoring = False
 
     def interrupt(self) -> None:
@@ -686,7 +609,13 @@ def execute(
         return
     control.check()
     driver.play_sequence(job, directory)
-    emit("job", state="succeeded", audio_completion="player_END", body_completion="servo_END")
+    emit(
+        "job",
+        state="succeeded",
+        audio_completion="player_END",
+        expression_completion="expression_END",
+        body_completion="servo_END",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

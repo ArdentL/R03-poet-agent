@@ -2,11 +2,11 @@
 
 输入诗词题目，分三步让机器人完成朗诵、口型、表情和身体动作：
 
-1. **生成方案**：DeepSeek 或豆包一次输出每句的正文、语气、表情和动作。
+1. **生成方案**：生成智能体输出正文、语气、表情和动作，结构校验通过后由点评智能体决定通过或打回重写。
 2. **生成音频**：程序将正文与语气注入 TTS，生成 WAV，分析实际停顿并准备任务包。
-3. **下发机器人**：复用已准备的音频和动作序列，不再调用模型或重新合成。
+3. **下发机器人**：复用已准备音频，逐句等待音频、表情和动作全部自然结束后再开始下一句，不以 STOP 换句。
 
-正常流程只调用一次文本模型。模型遗漏动作或返回无效方案时，退回错误重新生成，最多三次，不自动补写。
+正常流程调用两次文本模型：一次生成、一次独立点评，均使用当前选定的 DeepSeek 或豆包配置。结构校验失败或点评不通过时，将具体意见交回生成智能体重写，最多生成三版；只有通过校验与点评的方案才可生成音频。
 
 ## 快速开始
 
@@ -65,7 +65,7 @@ python -m pip install -e .
 | 模块 | 数据与职责 | 主要接口 |
 | --- | --- | --- |
 | `app` | 表演状态、阶段请求、互斥与幂等、取消与恢复、设置和记录存储 | `PerformanceManager`、`preparation.analyze_task/prepare` |
-| `poetry` | 诗词需求与完整方案、正文和动作规则、提示词、生成校验与有限重试 | `planning.generate_plan/render_prompt` |
+| `poetry` | 诗词需求与完整方案、正文和动作规则、提示词、生成校验、独立点评与有限重写 | `planning.generate_plan/render_prompt`、`reviewing.review_plan` |
 | `audio` | 语音合成、WAV 校验与转换、峰值归一、真实停顿与时间轴缓存 | `speech.synthesize`、`analysis.analyze`、`processing.normalize_peak` |
 | `robot` | 机器人配置、任务与任务包、实机能力、上传执行、租约与远端调度 | `client.inventory/run_job`、`bundle.build_bundle/execution_bundle` |
 
@@ -101,7 +101,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Input[诗词需求 + 可用能力] --> Plan[完整方案：正文、语气、表情、动作]
+    Input[诗词需求 + 可用能力] --> Generate[生成智能体：完整方案]
+    Generate --> Validate{结构与规则校验}
+    Validate -->|通过| Review{点评智能体}
+    Validate -->|失败，返回错误| Generate
+    Review -->|打回，返回具体意见| Generate
+    Review -->|通过| Plan[通过校验与点评的方案]
     Plan --> Narration[正文与语气组成朗诵提示]
     Narration --> WAV[TTS WAV]
     WAV --> Audio[格式规范化、实际停顿检测、峰值归一]
@@ -115,6 +120,7 @@ flowchart TD
 ```
 
 TTS 不接收机器人控制标签，模型不预测时间轴。自动任务根据实际停顿或缓存生成时间段；手动任务直接提供时间段。
+生成与重写合计最多三版。点评以独立上下文接收用户需求、体裁规则、可用能力与当前校验通过的完整方案，审阅内容和演绎质量；输出严格校验的 `approved`、`summary`、`issues`。无效点评最多重试三次，持续无效或服务失败时停止，不默认通过。两类智能体的提示词分别保存在 `src/poetry/prompts/planning.md` 与 `reviewing.md`。
 任务包由机器人模块装配，只包含 `audio.wav`、`job.json`、`job.schema.json`、`remote.py`、`wire.py`。
 远端执行器只依赖机器人已有 ROS 环境和标准库，不依赖本机业务模块；运行时资源通过包资源定位。
 
@@ -151,6 +157,6 @@ python -m ruff format --check .
 
 ## 当前边界
 
-单次音频最多 120 秒；TTS 提示词最多 3000 字符。机器人播放 24 kHz、单声道、16 位 PCM WAV。
+单次音频最多 120 秒，每句朗诵至少 3 秒，最多 40 句；TTS 提示词最多 3000 字符。机器人播放 24 kHz、单声道、16 位 PCM WAV。
 时间轴依据真实停顿生成，强配乐、连读或漏读可能影响诗句对应；找不到足够停顿时明确停止。
 只填题目时请核对模型提供的原文、作者和朝代，或直接粘贴已核验原文。

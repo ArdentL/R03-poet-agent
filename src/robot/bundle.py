@@ -66,4 +66,11 @@ def execution_bundle(
     job.job_id = request_id
     job.playback = playback
     save_model(destination / "job.json", job)
+    # Older stored bundles may contain the previous STOP-on-boundary executor.
+    # Refresh only the execution copy so explicit replays use completion barriers.
+    (destination / "remote.py").write_bytes(
+        files("robot.runtime").joinpath("remote.py").read_bytes()
+    )
+    shutil.copyfile(wire.__file__, destination / "wire.py")
+    write_json(destination / "job.schema.json", Job.model_json_schema())
     return job

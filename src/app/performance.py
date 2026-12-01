@@ -13,9 +13,10 @@ from pydantic import Field
 from audio.speech import synthesize
 from contracts import ExecutionEvent, Model
 from contracts.wire import JsonObject
+from poetry.dialogue import DialogueEntry
 from poetry.llm import ModelSettings
 from poetry.model import Poem, PoetrySpec
-from poetry.planning import generate_plan, render_prompt
+from poetry.planning import generate_plan, render_prompt, validate_actions
 from robot.bundle import execution_bundle
 from robot.client import inventory, run_job
 from robot.model import AutomaticTask, load_config
@@ -60,6 +61,7 @@ class Performance(Model):
     state: State = "generating"
     message: str = "正在读取实机能力并生成完整方案…"
     plan: Poem | None = None
+    dialogue: list[DialogueEntry] = Field(default_factory=list)
     audio_ready: bool = False
     controls_possible: bool = False
     audio_attempt: StageRequest | None = None
@@ -201,6 +203,11 @@ class PerformanceManager:
             self.current = Performance.model_validate(self.current.model_dump() | changes)
             self.store.save(self.current)
 
+    def _append_dialogue(self, entry: DialogueEntry) -> None:
+        with self.lock:
+            assert self.current is not None
+            self._update(dialogue=[*self.current.dialogue, entry])
+
     def _work(
         self,
         job: Performance,
@@ -230,7 +237,9 @@ class PerformanceManager:
             elif kind == "player":
                 self._update(
                     state="playing" if state == "START" else "finishing",
-                    message="机器人正在吟诗…" if state == "START" else "朗诵结束，等待动作完成…",
+                    message="机器人正在吟诗…"
+                    if state == "START"
+                    else "本句朗诵结束，等待表情和动作完成…",
                 )
             elif kind == "segment" and state == "running":
                 assert job.plan is not None
@@ -252,12 +261,20 @@ class PerformanceManager:
                 assert llm is not None
                 capabilities = inventory(config)
                 checkpoint()
-                plan = generate_plan(job.spec, capabilities, llm, cancel)
+                plan = generate_plan(
+                    job.spec,
+                    capabilities,
+                    llm,
+                    cancel,
+                    on_progress=lambda message: self._update(message=message),
+                    on_dialogue=self._append_dialogue,
+                )
                 checkpoint()
                 self.store.save_prompt(job.id, render_prompt(job.spec, plan))
-                self._update(plan=plan, state="ready", message="完整方案已生成，请生成音频。")
+                self._update(plan=plan, state="ready", message="方案已通过校验与点评，请生成音频。")
             elif stage == "audio":
                 assert job.plan is not None and request_id is not None
+                validate_actions(job.plan)
                 files = self.store.create_attempt(job.id, request_id)
                 audio = synthesize(
                     render_prompt(job.spec, job.plan), configured_key(self.project_root)
@@ -288,6 +305,8 @@ class PerformanceManager:
                 )
             else:
                 assert request_id is not None
+                assert job.plan is not None
+                validate_actions(job.plan)
                 source = self.store.files(
                     job.id, job.audio_attempt.id if job.audio_attempt else None
                 )

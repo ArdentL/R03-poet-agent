@@ -45,7 +45,7 @@ robot-poet analyze examples/task.json --config config/robot.json
 
 默认缓存为任务旁的 `task.timeline.json`，可用 `--timeline PATH` 指定。
 只编辑 `regions` 中的 `start_ms`／`end_ms`，不要改其他绑定字段。
-区间须非空、有序、不重叠、不越界。start_ms 触发表情／动作；end_ms 仅用于预览和校验。
+区间须非空、有序、不重叠、不越界。相邻区间之间取停顿的中点作为 PCM 分句边界；每句独立播放，保留文件全部采样帧。
 缓存绑定原始音频 SHA-256、真实 PCM 帧数、分析器版本和目标句数；
 音频、算法版本或 sequence 长度改变会重新分析。只换表情／动作名称不会覆盖手工调整。
 本次升级会将旧缓存重新生成为版本 2。
@@ -57,7 +57,7 @@ robot-poet analyze examples/task.json --config config/robot.json
 ## 自动音量与格式
 
 播放格式固定为 **24 kHz、单声道、S16LE**；分析单独转为 16 kHz 单声道。
-完整文件的开头、句间静音和尾音都保留，不裁剪、不拼接、不额外加静音。
+完整文件的开头、句间静音和尾音都保留，不丢帧、不重复采样、不额外补静音；机器人逐句播放，等待表情或动作结束可能使现场句间间隔长于文件中的停顿。
 长度根据实际 PCM 帧数读取；最多一小时、128 MiB PCM、256 句。
 
 打包时自动将**采样峰值归一到 −1 dBFS**，既可提升偏小的音频，也可降低接近满幅的音频。
@@ -99,43 +99,43 @@ ROS setup、python、work_dir 都是容器内路径。不填写时直接在 SSH 
 
 | 参数 | 默认值 | 含义 |
 |---|---:|---|
-| expression_offset_ms | 0 | 表情相对 START＋语音起点的校准 |
-| action_offset_ms | 0 | 动作独立校准 |
+| expression_offset_ms | 0 | 逐句完成模式要求为 0 |
+| action_offset_ms | 0 | 逐句完成模式要求为 0 |
 | start_timeout | 30 s | 等待播放器 START 的上限 |
-| end_timeout | 120 s | START＋完整音频时长后等待 END 的额外上限 |
-| action_timeout | 30 s | 动作请求到自然 END 的上限 |
+| end_timeout | 120 s | 本句 START＋本句音频时长后等待 END 的额外上限 |
+| action_timeout | 30 s | 本句表情及动作请求到自然 END 的上限 |
 | discovery_timeout | 10 s | 执行前等待现有链路 |
 | service_timeout | 5 s | 单个异步服务请求上限 |
 | lease_timeout | 10 s | SSH 心跳租约 |
 
-两个 offset 为 −5000..5000 ms，最早钳制到播放器 START。
+逐句完成模式不使用时间轴偏移；两个 offset 必须为 0，非零值在发送控制前明确拒绝。
 旧 gain_db、analysis、sample_rate／channels、chunk_ms／send_interval_ms 及废弃缓冲参数已移除；
 本仓库配置已迁移。其他旧配置请按示例删除这些字段，未知字段和错误类型会明确拒绝。
 
 ## 机器人行为
 
 ```text
-DialogueCtrl（整份音频，一个唯一 dialogue_id）
+DialogueCtrl（逐句 PCM，每句独立唯一 dialogue_id）
   → /dgrobot/dialogue_ctrl → Audio2Face
   → /dgrobot/dialogue_ctrl_audio2face（音频＋口型）→ s1_control_center
       ├─ /s1/gateway/audio_sync_data → 已有播放器
       └─ /head_node/gateway/audio_face_clip → 已有头节点
 ```
 
-只接受 `/dgrobot/dialogue_status` 中匹配 dialogue_id 的播放器 START／END。
-表达式走 head_command 的 LOCAL 打断；口型上下文不会按句重置。
-所有服务调用均异步，不阻塞供音。播放器 END 后，等待最后一个动作自然 END。
+只接受 `/dgrobot/dialogue_status` 中匹配当前句 dialogue_id 的播放器 START／END。
+每句播放器 START 时异步发送本句的表情与身体动作；`head_command` 不带 LOCAL 打断，身体只发 START。
+必须同时收到本句播放器 END、表情 START 后的 END，以及匹配 action_id 的身体动作 START/END，才启动下一句。
+服务受理不表示播放完成。缺任一完成事件会报 unknown，不自动推进或重播。
+表情协议只有表情名称、没有请求 ID，因此仅在本句已发出且收到同名 START 后接受同名 END；运行期间应避免其他程序控制同一表情通道。
 
-支持九个动作：手垂下、指向右前、指向右边、指向左前、指向左边、欢迎、自我介绍、自检、默认_body。
-执行前通过 get_action_list 动态核对，表情也会查询实机清单。
-servo_action 使用 int_args=[1]、str_args=[唯一 action_id, 动作名]，不发送归一化位置。
+机器人完整能力仍为九个动作，CLI 可执行已有任务中的九个动作，`action: null` 表示本句不请求身体动作。
+网页诗词规划只使用五个动作：默认_body、指向左前、指向右前、指向左边、指向右边；每句必选一个，不能为 null。
+情绪强度按默认_body < 指向左前/右前 < 指向左边/右边选择，不要求逐句递增。
+执行前通过 get_action_list 和表情清单动态核对实机能力。
 
-新动作到来时，未结束的旧动作先异步 STOP，受理后再启动新动作，并记录旧动作 interrupted。
-仅匹配 action_id 的 servo_status START／END／FAIL 生效，迟到旧状态不能完成新动作。
-STOP 已有的默认回位行为保留，不重复发回位；STOP 受理不代表机械回位完成。
-请求未确定便到下一动作边界时报告 unknown，不积压、补执行过期动作。
-取消、信号、SSH 心跳丢失或失败时尽力同时打断对话音频／口型和身体动作。
-缺少状态或连接丢失报告 unknown；明确拒绝或 FAIL 报告 failed；不自动重放。
+正常句间不发送 STOP，不打断未结束的音频、表情或身体动作。动作脚本自身包含的回位段仍会完整播放。
+取消、信号、SSH 心跳丢失或失败时仍尽力打断音频与身体动作；异常 STOP 保留机器人默认回位行为，受理不代表机械回位完成。
+再次下发时复制已准备任务包，更新执行副本的运行脚本与协议资源，源产物不覆盖；旧方案若不满足五动作规则，网页要求重新生成；每句至少 3 秒仅通过 TTS 提示词要求，不在生成后或下发前硬性校验。
 
 头部眉毛掩码补丁及回滚步骤见 [补丁说明](../patches/README.md)。
 补丁只交付在仓库，需要人工应用并重新加载头节点；其余头实例不受影响。

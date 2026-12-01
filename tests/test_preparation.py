@@ -182,6 +182,16 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(job.segments[0].id, "sentence-0001")
         self.assertEqual(job.segments[0].action, "欢迎")
 
+    def test_replay_refreshes_old_executor_without_modifying_source(self) -> None:
+        bundle = self.prepare_manual()
+        old_executor = b"# old executor with STOP at sentence boundaries\n"
+        (bundle / "remote.py").write_bytes(old_executor)
+        target = self.root / "replay"
+        execution_bundle(bundle, target, "job-" + "b" * 32, PlaybackOptions())
+        self.assertEqual((bundle / "remote.py").read_bytes(), old_executor)
+        self.assertIn(b"class SentenceRunner", (target / "remote.py").read_bytes())
+        self.assertEqual((bundle / "audio.wav").read_bytes(), (target / "audio.wav").read_bytes())
+
     def test_audio_cannot_overwrite_source_with_timeline(self) -> None:
         before = self.source.read_bytes()
         with self.assertRaisesRegex(ValidationError, "overwrite"):

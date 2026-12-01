@@ -3,7 +3,11 @@
 import ipaddress
 import json
 import re
+import threading
+import time
+from datetime import datetime, timezone
 from http.client import HTTPException
+from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -14,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from contracts import IntegrationError
 
 RESPONSE_LIMIT = 1024 * 1024
+DIALOGUE_LOG = Path("llm.log")
+_LOG_LOCK = threading.Lock()
 HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
@@ -88,6 +94,12 @@ class ModelSettings(BaseModel):
         return self.deepseek if self.provider == "deepseek" else self.doubao
 
 
+def _log_dialogue(label: str, body: bytes) -> None:
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _LOG_LOCK, DIALOGUE_LOG.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n=== {timestamp} {label} ===\n{body.decode('utf-8', errors='replace')}\n")
+
+
 def call_model(
     settings: ModelSettings, messages: list[dict[str, str]], *, max_tokens: int = 4096
 ) -> str:
@@ -103,14 +115,8 @@ def call_model(
         "messages": messages,
         "response_format": {"type": "json_object"},
         "max_tokens": max_tokens,
+        "reasoning_effort": "low",
     }
-    if settings.provider == "doubao":
-        payload["thinking"] = {"type": "disabled"}
-    elif urlsplit(endpoint).hostname == "api.deepseek.com" and config.model in {
-        "deepseek-flash",
-        "deepseek-v4-pro",
-    }:
-        payload["thinking"] = {"type": "disabled"}
     request = Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -121,13 +127,17 @@ def call_model(
         },
         method="POST",
     )
+    _log_dialogue("REQUEST", request.data)
+    started = time.monotonic()
+    phase = "连接或等待响应头"
     try:
-        timeout = 90 if max_tokens <= 4096 else 180
-        with build_opener(NoApiRedirect()).open(request, timeout=timeout) as response:
+        with build_opener(NoApiRedirect()).open(request, timeout=180) as response:
+            phase = "读取响应正文"
             raw = response.read(RESPONSE_LIMIT + 1)
     except HTTPError as error:
         code = error.code
-        error.close()
+        with error:
+            _log_dialogue(f"RESPONSE HTTP {code}", error.read(RESPONSE_LIMIT + 1))
         details = {
             400: "API 拒绝了请求，请确认模型和接口支持 JSON 输出。",
             401: "API Key 验证失败，请检查设置。",
@@ -139,9 +149,15 @@ def call_model(
         if 300 <= code < 400:
             raise IntegrationError("API 地址返回重定向，请填写最终接口地址。") from None
         raise IntegrationError(details.get(code, f"API 请求失败（HTTP {code}）。")) from None
-    except (URLError, OSError, HTTPException):
-        raise IntegrationError("连接 API 失败或超时，请检查网络和接口地址。") from None
+    except (URLError, OSError, HTTPException) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        elapsed = time.monotonic() - started
+        detail = f"{type(reason).__name__}: {reason}".replace(config.api_key, "[REDACTED]")
+        message = f"API 请求失败（{phase}，已耗时 {elapsed:.1f} 秒）：{detail}"
+        _log_dialogue("ERROR", f"{endpoint}\n{message}".encode())
+        raise IntegrationError(message) from None
 
+    _log_dialogue("RESPONSE", raw)
     if len(raw) > RESPONSE_LIMIT:
         raise IntegrationError("API 响应超过大小限制。")
     try:

@@ -22,6 +22,7 @@ outputs/
 *.log
 *.mp3
 *.wav
+!/src/audio/references/speaker1_system_ready.wav
 !/examples/chunxiao.wav
 *.ogg
 *.pcm
