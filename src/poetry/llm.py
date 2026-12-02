@@ -3,9 +3,7 @@
 import ipaddress
 import json
 import re
-import threading
 import time
-from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Literal
@@ -16,10 +14,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from contracts import IntegrationError
+from contracts.diagnostics import append_log
 
 RESPONSE_LIMIT = 1024 * 1024
 DIALOGUE_LOG = Path("llm.log")
-_LOG_LOCK = threading.Lock()
 HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
@@ -95,9 +93,7 @@ class ModelSettings(BaseModel):
 
 
 def _log_dialogue(label: str, body: bytes) -> None:
-    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with _LOG_LOCK, DIALOGUE_LOG.open("a", encoding="utf-8") as stream:
-        stream.write(f"\n=== {timestamp} {label} ===\n{body.decode('utf-8', errors='replace')}\n")
+    append_log(DIALOGUE_LOG, label, body)
 
 
 def call_model(

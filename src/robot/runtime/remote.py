@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Robot-side sentence-by-sentence Audio2Face executor with completion barriers."""
+"""Robot-side Audio2Face playback with independently queued expression/body cues."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import wave
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -191,8 +192,6 @@ class PendingRequest:
 
 
 class SentenceDriver(Protocol):
-    player_start: float | None
-    player_end: float | None
     active_action: str | None
     current_expression: str | None
 
@@ -202,13 +201,14 @@ class SentenceDriver(Protocol):
 
 
 class SentenceRunner:
-    """One sentence owns all three channels until their real END events arrive."""
+    """A sentence's expression/body pair waits its turn after its audio START."""
 
     def __init__(self, driver: SentenceDriver, job: JsonObject, segment: JsonObject) -> None:
         self.driver, self.options, self.segment = driver, job["playback"], segment
         self.expression_pending: PendingRequest | None = None
         self.action_pending: PendingRequest | None = None
         self.dispatched = False
+        self.audio_started = self.audio_ended = False
         self.expression_started = self.expression_ended = False
         self.action_started = False
         self.action_ended = segment.get("action") is None
@@ -262,11 +262,11 @@ class SentenceRunner:
 
     def pump(self) -> None:
         now = time.monotonic()
-        if not self.dispatched and self.driver.player_start is not None:
+        if not self.dispatched and self.audio_started:
             self.dispatched = True
             self.deadline = now + self.options["action_timeout"]
             self.driver.current_expression = self.segment["expression"]
-            # No interrupt_level: the preceding sentence has already completed.
+            # No interrupt_level: the preceding expression/body pair has completed.
             strings = (self.expression_id, self.segment["expression"], "", "", "", "", "", "")
             self.expression_pending = PendingRequest(
                 "expression",
@@ -288,7 +288,12 @@ class SentenceRunner:
                     name=self.segment["action"],
                     state="requested",
                 )
-            emit("segment", id=self.segment["id"], state="running", timing="sentence_player_START")
+            emit(
+                "segment",
+                id=self.segment["id"],
+                state="controls_started",
+                timing="ordered_after_player_START",
+            )
         if self.expression_pending and self.expression_pending.accepted():
             self.expression_pending = None
         if self.action_pending and self.action_pending.accepted():
@@ -301,7 +306,7 @@ class SentenceRunner:
     def finished(self) -> bool:
         return (
             self.dispatched
-            and self.driver.player_end is not None
+            and self.audio_ended
             and self.expression_ended
             and self.action_ended
             and self.expression_pending is None
@@ -336,6 +341,7 @@ class RosDriver:
         self.player_start: float | None = None
         self.player_end: float | None = None
         self.runner: SentenceRunner | None = None
+        self.audio_runner: SentenceRunner | None = None
         self.node: Any = None
         self.frame_index = 0
         self.monitoring = False
@@ -372,17 +378,34 @@ class RosDriver:
             return
         if message.status == 1 and self.player_start is None:
             self.player_start = time.monotonic()
+            if self.audio_runner is not None:
+                self.audio_runner.audio_started = True
             emit(
                 "player",
+                id=self.audio_runner.segment["id"] if self.audio_runner else "",
                 dialogue_id=self.active_session,
                 state="START",
                 monotonic=self.player_start,
             )
+            if self.audio_runner is not None:
+                emit(
+                    "segment",
+                    id=self.audio_runner.segment["id"],
+                    state="running",
+                    timing="sentence_player_START",
+                )
         elif message.status == 2 and self.player_end is None:
             if self.player_start is None:
                 raise OutcomeUnknown("Player END without START")
             self.player_end = time.monotonic()
-            emit("player", dialogue_id=self.active_session, state="END")
+            if self.audio_runner is not None:
+                self.audio_runner.audio_ended = True
+            emit(
+                "player",
+                dialogue_id=self.active_session,
+                state="END",
+                id=self.audio_runner.segment["id"] if self.audio_runner else "",
+            )
 
     def topology_ready(self) -> bool:
         # Confirm the existing combined path, not merely an arbitrary subscriber.
@@ -470,20 +493,38 @@ class RosDriver:
         if self.options["expression_offset_ms"] or self.options["action_offset_ms"]:
             raise ValidationError("Sentence playback requires expression/action offsets to be zero")
         self.monitoring = True
+        runners: deque[SentenceRunner] = deque()
         with wave.open(str(directory / "audio.wav"), "rb") as stream:
             for segment, first, last in sentence_ranges(job):
                 self.control.check()
                 self.active_session = job["job_id"] + "/dialogue/" + segment["id"]
                 self.player_start = self.player_end = None
                 self.frame_index = 0
-                self.runner = SentenceRunner(self, job, segment)
+                self.audio_runner = SentenceRunner(self, job, segment)
+                runners.append(self.audio_runner)
                 sent_at = time.monotonic()
                 duration = (last - first) / PLAYBACK_RATE
 
                 def pump(seconds: float = 0) -> None:
                     self.tick(seconds)
-                    assert self.runner is not None
-                    self.runner.pump()
+                    while runners:
+                        self.runner = runners[0]
+                        self.runner.pump()
+                        if not self.runner.finished():
+                            break
+                        completed = runners.popleft().segment
+                        emit(
+                            "segment",
+                            id=completed["id"],
+                            state="succeeded",
+                            audio_completion="player_END",
+                            expression_completion="expression_END",
+                            body_completion="servo_END"
+                            if completed.get("action")
+                            else "not_requested",
+                        )
+                        self.runner = None
+                        self.current_expression = None
                     now = time.monotonic()
                     if self.player_start is None and now - sent_at >= self.options["start_timeout"]:
                         raise OutcomeUnknown("Sentence player START timeout; no replay")
@@ -517,25 +558,20 @@ class RosDriver:
                         pump(min(0.01, max(0, deadline - time.monotonic())))
                     pump()
                 self.send(self.Dialogue.FREME_END)
-                while not self.runner.finished():
+                while self.player_end is None:
                     pump(0.01)
-                emit(
-                    "segment",
-                    id=segment["id"],
-                    state="succeeded",
-                    audio_completion="player_END",
-                    expression_completion="expression_END",
-                    body_completion="servo_END" if segment.get("action") else "not_requested",
-                )
-                self.runner = None
-                self.active_session = None
-                self.current_expression = None
+            # Audio can finish ahead of the ordered cue queue. Drain it before success.
+            while runners:
+                pump(0.01)
+        self.audio_runner = None
+        self.active_session = None
         self.monitoring = False
 
     def interrupt(self) -> None:
         if not self.active_session and not self.active_action:
             return
         self.runner = None
+        self.audio_runner = None
         # Submit BOTH interrupts before waiting on either response, even after cancellation.
         stop_future = None
         if self.active_session and self.publisher is not None:

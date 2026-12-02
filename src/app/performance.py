@@ -1,4 +1,4 @@
-"""Three explicit stages sharing one immutable plan and one prepared audio bundle."""
+"""Generate three plans, select one explicitly, then synthesize and execute it."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from audio.speech import synthesize
 from contracts import ExecutionEvent, Model
@@ -16,7 +16,7 @@ from contracts.wire import JsonObject
 from poetry.dialogue import DialogueEntry
 from poetry.llm import ModelSettings
 from poetry.model import Poem, PoetrySpec
-from poetry.planning import generate_plan, render_prompt, validate_actions
+from poetry.planning import generate_plans, render_prompt, validate_actions
 from robot.bundle import execution_bundle
 from robot.client import inventory, run_job
 from robot.model import AutomaticTask, load_config
@@ -49,17 +49,23 @@ class StageRequest(Model):
     id: str = Field(pattern=r"^job-[0-9a-f]{32}$")
 
 
+class PlanSelection(Model):
+    plan_index: int = Field(ge=0, le=2)
+
+
 class ActionProgress(Model):
     name: str
     state: str
 
 
 class Performance(Model):
-    version: Literal[3] = 3
+    version: Literal[4] = 4
     id: str = Field(pattern=r"^job-[0-9a-f]{32}$")
     spec: PoetrySpec
     state: State = "generating"
-    message: str = "正在读取实机能力并生成完整方案…"
+    message: str = "正在读取实机能力并生成 3 个候选方案…"
+    plans: list[Poem] = Field(default_factory=list, max_length=3)
+    selected_plan: int | None = Field(default=None, ge=0, le=2)
     plan: Poem | None = None
     dialogue: list[DialogueEntry] = Field(default_factory=list)
     audio_ready: bool = False
@@ -67,6 +73,38 @@ class Performance(Model):
     audio_attempt: StageRequest | None = None
     requests: dict[str, Stage] = Field(default_factory=dict)
     actions: dict[str, ActionProgress] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_single_plan(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("version") == 3:
+            data = dict(data)
+            data["version"] = 4
+            data["plans"] = [data["plan"]] if data.get("plan") else []
+            data["selected_plan"] = 0 if data.get("plan") else None
+            data["dialogue"] = [
+                entry
+                for entry in data.get("dialogue", [])
+                if entry.get("actor") in {"generator", "validator"}
+            ]
+            data["dialogue"] = [
+                entry | {"content": "结构与规则校验通过。"}
+                if entry.get("actor") == "validator" and entry.get("status") == "passed"
+                else entry
+                for entry in data["dialogue"]
+            ]
+            if data.get("state") == "ready":
+                data["message"] = "已恢复原有方案，可继续生成音频或重新生成 3 个方案。"
+        return data
+
+    @model_validator(mode="after")
+    def consistent_selection(self) -> Performance:
+        if self.selected_plan is None:
+            if self.plan is not None or self.audio_ready:
+                raise ValueError("请先选择一个方案。")
+        elif self.selected_plan >= len(self.plans) or self.plan != self.plans[self.selected_plan]:
+            raise ValueError("已选方案与候选方案不一致。")
+        return self
 
 
 class PerformanceManager:
@@ -88,12 +126,14 @@ class PerformanceManager:
         self.worker: threading.Thread | None = None
         self.current: Performance | None = None
         for data in self.store.records():
-            if data.get("version") != 3:
+            if data.get("version") not in {3, 4}:
                 continue  # Keep old artifacts on disk; they cannot be replayed through the new API.
             job = Performance.model_validate(data)
             if job.state not in SETTLED:
                 job.state = "unknown" if job.controls_possible else "cancelled"
                 job.message = "上次运行中断，未自动恢复；请确认机器人状态。"
+                self.store.save(job)
+            elif data.get("version") == 3:
                 self.store.save(job)
             self.current = job
 
@@ -129,6 +169,32 @@ class PerformanceManager:
     def audio(self, job_id: str, request_id: str) -> Performance:
         return self._advance(job_id, "audio", request_id)
 
+    def select(self, job_id: str, plan_index: int) -> Performance:
+        selection = PlanSelection(plan_index=plan_index)
+        with self.lock:
+            self._idle()
+            if self.current is None or self.current.id != job_id:
+                raise ValueError("请使用当前任务选择方案。")
+            job = self.current
+            if job.state not in SETTLED or selection.plan_index >= len(job.plans):
+                raise ValueError("候选方案尚未就绪或所选方案不存在。")
+            if selection.plan_index == job.selected_plan:
+                return job.model_copy(deep=True)
+            plan = job.plans[selection.plan_index]
+            self.store.save_prompt(job.id, render_prompt(job.spec, plan))
+            self._update(
+                selected_plan=selection.plan_index,
+                plan=plan,
+                state="ready",
+                audio_ready=False,
+                audio_attempt=None,
+                controls_possible=False,
+                actions={},
+                message=f"已选择方案 {selection.plan_index + 1}，请生成音频。",
+            )
+            assert self.current is not None
+            return self.current.model_copy(deep=True)
+
     def play(self, job_id: str, request_id: str) -> Performance:
         return self._advance(job_id, "play", request_id)
 
@@ -145,8 +211,10 @@ class PerformanceManager:
             self._idle()
             if job.state not in SETTLED:
                 raise ValueError("已有步骤正在执行，请等待完成或停止。")
-            if job.plan is None or (stage == "play" and not job.audio_ready):
-                raise ValueError("请先完成前一步。")
+            if job.plan is None:
+                raise ValueError("请先选择一个方案。")
+            if stage == "play" and not job.audio_ready:
+                raise ValueError("请先为已选方案生成音频。")
             load_config(self.config_path)
             if stage == "audio":
                 configured_key(self.project_root)
@@ -235,11 +303,18 @@ class PerformanceManager:
             elif kind == "local" and state == "cleanup_failed":
                 cleanup_warning = "远端文件清理失败，已保留报告。"
             elif kind == "player":
+                last_audio_ended = (
+                    state == "END"
+                    and job.plan is not None
+                    and event.segment_id == f"sentence-{len(job.plan.lines):04d}"
+                )
                 self._update(
-                    state="playing" if state == "START" else "finishing",
+                    state="finishing" if last_audio_ended else "playing",
                     message="机器人正在吟诗…"
                     if state == "START"
-                    else "本句朗诵结束，等待表情和动作完成…",
+                    else "朗诵结束，等待剩余表情和动作完成…"
+                    if last_audio_ended
+                    else "本句朗诵结束，正在接播下一句…",
                 )
             elif kind == "segment" and state == "running":
                 assert job.plan is not None
@@ -261,7 +336,7 @@ class PerformanceManager:
                 assert llm is not None
                 capabilities = inventory(config)
                 checkpoint()
-                plan = generate_plan(
+                plans = generate_plans(
                     job.spec,
                     capabilities,
                     llm,
@@ -270,14 +345,15 @@ class PerformanceManager:
                     on_dialogue=self._append_dialogue,
                 )
                 checkpoint()
-                self.store.save_prompt(job.id, render_prompt(job.spec, plan))
-                self._update(plan=plan, state="ready", message="方案已通过校验与点评，请生成音频。")
+                self._update(plans=plans, state="ready", message="3 个方案已生成，请选择一个继续。")
             elif stage == "audio":
                 assert job.plan is not None and request_id is not None
                 validate_actions(job.plan)
                 files = self.store.create_attempt(job.id, request_id)
                 audio = synthesize(
-                    render_prompt(job.spec, job.plan), configured_key(self.project_root)
+                    render_prompt(job.spec, job.plan),
+                    configured_key(self.project_root),
+                    spoken_text=job.plan.body,
                 )
                 checkpoint()
                 self.store.save_audio(files, audio)

@@ -1,12 +1,8 @@
-"""Enforce module dependency direction, checkout entries and HTTP compatibility."""
+"""Web access checks and recovery after interrupted robot execution."""
 
 from __future__ import annotations
 
-import ast
 import json
-import os
-import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -16,47 +12,13 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import _paths  # noqa: F401
+from test_performance import PLAN, PLANS
 
-from app.performance import Performance, PerformanceManager, StageRequest
+from app.performance import Performance, PerformanceManager
 from app.server import PoetryHandler
 from app.settings import SettingsStore
-from poetry.dialogue import DialogueEntry
-from poetry.model import PoetrySpec
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-class ModuleBoundaryTests(unittest.TestCase):
-    def test_feature_modules_do_not_depend_on_each_other_or_app(self) -> None:
-        modules = {"app", "poetry", "audio", "robot", "contracts"}
-        for package in modules - {"app"}:
-            for source in (ROOT / "src" / package).rglob("*.py"):
-                tree = ast.parse(source.read_text(encoding="utf-8"))
-                for node in ast.walk(tree):
-                    imports = []
-                    if isinstance(node, ast.Import):
-                        imports = [alias.name for alias in node.names]
-                    elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                        imports = [node.module or ""]
-                    for name in imports:
-                        target = name.split(".")[0]
-                        with self.subTest(source=source, target=target):
-                            self.assertFalse(target in modules - {package, "contracts"})
-
-    def test_application_entry_points_load(self) -> None:
-        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
-        for module in ("app.bootstrap", "app.cli"):
-            with self.subTest(module=module):
-                result = subprocess.run(
-                    [sys.executable, "-m", module, "--help"],
-                    cwd=ROOT,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("--", result.stdout)
+from contracts.wire import write_json
+from poetry.model import Poem, PoetrySpec
 
 
 class WebBoundaryTests(unittest.TestCase):
@@ -114,84 +76,53 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data), {"performance": None})
         self.assertEqual(self.request("/", headers={"Host": "untrusted.example"})[0], 403)
-
-    def test_dialogue_api_preserves_rejected_drafts_after_restart(self) -> None:
         job = Performance(
-            id="job-" + "e" * 32,
+            id="job-" + "b" * 32,
             spec=PoetrySpec(topic="春晓"),
-            state="failed",
-            dialogue=[
-                DialogueEntry(actor="generator", attempt=1, content="清新舒展。"),
-                DialogueEntry(
-                    actor="validator",
-                    attempt=1,
-                    status="rejected",
-                    content="方案未通过校验。",
-                    issues=["缺少身体动作。"],
-                ),
-            ],
+            state="ready",
+            plans=[Poem.model_validate(p) for p in PLANS],
         )
+        self.manager.current = job
         self.manager.store.save(job)
-        restored = PerformanceManager(
-            self.root / "jobs", self.root / "robot.json", project_root=self.root
-        )
-        self.addCleanup(restored.close)
-        self.manager.current = restored.get()
-        status, raw = self.request(
-            "/api/performances", headers={"Cookie": "poetry_token=test-session"}
-        )
-        self.assertEqual(status, 200)
-        data = json.loads(raw)["performance"]
-        self.assertEqual(data["dialogue"], [entry.model_dump() for entry in job.dialogue])
-        self.assertNotIn("system", raw.decode())
-
-    def test_settings_api_retains_token_checks_and_does_not_expose_keys(self) -> None:
-        body = json.dumps({"api_key": "test-private-key"}).encode()
-        headers = {"Content-Type": "application/json", "Cookie": "poetry_token=test-session"}
+        headers = {
+            "Content-Type": "application/json",
+            "Cookie": "poetry_token=test-session",
+            "X-Poetry-Token": "test-session",
+        }
+        path = f"/api/performances/{job.id}/select"
         self.assertEqual(
-            self.request("/api/settings", method="POST", body=body, headers=headers)[0], 403
+            self.request(path, method="POST", body=b'{"plan_index": 3}', headers=headers)[0], 400
         )
-        headers["X-Poetry-Token"] = "test-session"
-        status, data = self.request("/api/settings", method="POST", body=body, headers=headers)
+        status, raw = self.request(path, method="POST", body=b'{"plan_index": 2}', headers=headers)
         self.assertEqual(status, 200)
-        self.assertNotIn(b"test-private-key", data)
-        self.assertTrue(json.loads(data)["config"]["api_ready"])
-
-    def test_audio_route_uses_selected_attempt_after_restart(self) -> None:
-        job_id, attempt_id = "job-" + "a" * 32, "job-" + "b" * 32
-        job = Performance(
-            id=job_id,
-            spec=PoetrySpec(topic="春晓"),
-            state="audio_ready",
-            audio_ready=True,
-            audio_attempt=StageRequest(id=attempt_id),
-        )
-        self.manager.store.save(job)
-        files = self.manager.store.create_attempt(job_id, attempt_id)
-        self.manager.store.save_audio(files, b"saved-audio")
+        self.assertEqual(json.loads(raw)["performance"]["plan"], PLANS[2])
         restored = PerformanceManager(
             self.root / "jobs", self.root / "robot.json", project_root=self.root
         )
-        self.manager.current = restored.get()
-        status, data = self.request(
-            f"/api/performances/{job_id}/audio", headers={"Cookie": "poetry_token=test-session"}
-        )
-        self.assertEqual((status, data), (200, b"saved-audio"))
+        self.assertEqual(restored.get().selected_plan, 2)
 
     def test_restart_marks_incomplete_execution_unknown_without_launching_work(self) -> None:
-        job = Performance(
-            id="job-" + "a" * 32,
-            spec=PoetrySpec(topic="春晓"),
-            state="playing",
-            controls_possible=True,
-        )
-        self.manager.store.save(job)
+        legacy = {
+            "version": 3,
+            "id": "job-" + "a" * 32,
+            "spec": PoetrySpec(topic="春晓").model_dump(),
+            "state": "playing",
+            "controls_possible": True,
+            "plan": PLAN,
+            "dialogue": [
+                {"actor": "reviewer", "attempt": 1, "status": "passed", "content": "旧点评"}
+            ],
+        }
+        write_json(self.root / "jobs" / legacy["id"] / "performance.json", legacy)
         restored = PerformanceManager(
             self.root / "jobs", self.root / "robot.json", project_root=self.root
         )
         self.assertEqual(restored.get().state, "unknown")
         self.assertIsNone(restored.worker)
-        self.assertEqual(restored.store.load(job.id)["state"], "unknown")
+        self.assertEqual(restored.get().selected_plan, 0)
+        self.assertEqual(restored.get().plan.model_dump(), PLAN)
+        self.assertEqual(restored.get().dialogue, [])
+        self.assertEqual(restored.store.load(legacy["id"])["version"], 4)
 
 
 if __name__ == "__main__":

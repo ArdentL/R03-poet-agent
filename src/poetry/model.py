@@ -88,3 +88,7 @@ class Poem(Model):
         return [
             SequenceEntry(expression=line.expression, action=line.action) for line in self.lines
         ]
+
+
+class PlanOptions(Model):
+    plans: list[Poem] = Field(min_length=3, max_length=3)

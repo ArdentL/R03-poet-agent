@@ -84,7 +84,6 @@ input::placeholder, textarea::placeholder { color: #667182; opacity: 1; }
 .paper textarea { margin-top: 11px; min-height: 210px; padding: 4px 8px; font-size: clamp(1.01rem, 2.2vw, 1.16rem); line-height: 1.83; resize: vertical; }
 .draft-actions { padding: 12px clamp(16px, 2.2vw, 28px); border-top: 1px solid #e1d9cd; background: #f7f5eb; }
 .draft-actions .button { min-height: 37px; padding-block: 5px; }
-.review .section-heading { align-items: baseline; }
 .text-button { padding: 4px 0; border: 0; color: #365789; background: transparent; font-size: .84rem; }
 .text-button:not(:disabled):hover { text-decoration: underline; }
 .check-list { display: grid; gap: 5px; margin: 9px 0 0; padding: 0; list-style: none; }
@@ -148,11 +147,17 @@ dialog::backdrop { background: rgb(20 31 58 / .56); }
 .plan-table th, .plan-table td { padding: 12px 14px; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
 .plan-table th { white-space: nowrap; color: var(--muted); }
 .plan-table td:first-child { min-width: 130px; font-family: var(--serif); font-size: 1rem; }
+.plan-options { display: grid; gap: 16px; padding: 0 20px 20px; }
+.plan-option { min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fffefa; }
+.plan-option.is-selected { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+.plan-option-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 16px 16px 8px; }
+.plan-option-heading h3 { margin: 0; font: 600 1.12rem/1.5 var(--serif); }
+.plan-source { padding: 0 16px; color: var(--muted); font-size: .78rem; }
 #cancel-performance { margin-top: 10px; }
 
 
 /* Conversation uses the workbench's ink, paper and vermilion palette. */
-.dialogue-panel { margin-bottom: 24px; border: 1px solid var(--line); border-radius: 10px; background: #f8f9f6; overflow: hidden; box-shadow: 0 3px 12px rgb(25 43 87 / .035); }
+.dialogue-panel { margin-top: 24px; border: 1px solid var(--line); border-radius: 10px; background: #f8f9f6; overflow: hidden; box-shadow: 0 3px 12px rgb(25 43 87 / .035); }
 .dialogue-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 24px 0; }
 .dialogue-kicker { margin-bottom: 4px; color: #727b86; font-size: .68rem; font-weight: 600; letter-spacing: .18em; }
 .dialogue-heading h2 { font: 700 1.38rem/1.4 var(--serif); }
@@ -176,10 +181,8 @@ dialog::backdrop { background: rgb(20 31 58 / .56); }
 .chat-bubble { padding: 13px 16px; border: 1px solid #d9e1eb; border-radius: 2px 13px 13px 13px; background: #eef3fa; color: #2d405d; font-size: .85rem; line-height: 1.85; overflow-wrap: anywhere; }
 .chat-bubble p, .chat-issues { white-space: pre-wrap; }
 .chat-generator .chat-bubble { font-family: var(--serif); font-size: .93rem; }
-.chat-reviewer, .chat-user { flex-direction: row-reverse; }
-.chat-reviewer .chat-meta, .chat-user .chat-meta { justify-content: flex-end; }
-.chat-reviewer .chat-avatar { color: #9c5b41; border-color: #e4d5c7; background: #f2e9df; }
-.chat-reviewer .chat-bubble { border-radius: 13px 2px 13px 13px; border-color: #e3d9cb; background: #fcf7ef; color: #594b3e; }
+.chat-user { flex-direction: row-reverse; }
+.chat-user .chat-meta { justify-content: flex-end; }
 .chat-user .chat-avatar { color: #64726a; border-color: #d2dcd5; background: #e9efea; }
 .chat-user .chat-bubble { border-radius: 13px 2px 13px 13px; border-color: #d9e2da; background: #f1f5ef; color: #45584c; }
 .chat-validator { gap: 9px; }
@@ -188,7 +191,7 @@ dialog::backdrop { background: rgb(20 31 58 / .56); }
 .chat-validator .chat-bubble { padding: 9px 13px; border-color: #dce2da; background: #f5f7f2; color: #5d6a5e; font-size: .77rem; }
 .chat-badge { padding: 1px 6px; border: 1px solid transparent; border-radius: 4px; font-size: .64rem; font-weight: 500; }
 .badge-passed { color: #3a6b55; border-color: #ccded0; background: #edf5ee; }
-.badge-rejected, .badge-invalid { color: #9c4c32; border-color: #ead1c1; background: #fcf0e7; }
+.badge-rejected { color: #9c4c32; border-color: #ead1c1; background: #fcf0e7; }
 .chat-issues { margin: 8px 0 0; padding: 9px 0 0 17px; border-top: 1px solid rgb(140 107 76 / .16); }
 .chat-issues li + li { margin-top: 6px; }
 .chat-round { display: flex; align-items: center; gap: 12px; margin: 24px 0 18px; color: #7b838d; font-size: .68rem; letter-spacing: .06em; }

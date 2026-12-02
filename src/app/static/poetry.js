@@ -21,7 +21,6 @@
   const speakers = {
     user: { name: '你', icon: ['M20 21v-2a7 7 0 0 0-14 0v2', 'M17 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0'] },
     generator: { name: '生成智能体', icon: ['m15 4 5 5-10 10-6 1 1-6L15 4Z', 'm12 7 5 5', 'M4 23h16'] },
-    reviewer: { name: '点评智能体', icon: ['M5 3h14v18H5z', 'M9 7h6', 'M9 11h6', 'm9 16 2 2 4-4'] },
     validator: { name: '方案校验', icon: ['M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z', 'm8 12 3 3 5-6'] },
   };
 
@@ -48,11 +47,10 @@
     const body = element('div', 'chat-body');
     const meta = element('div', 'chat-meta');
     meta.append(element('strong', '', speaker.name));
-    const badges = { passed: '通过', rejected: '未通过', invalid: '格式未通过' };
-    if (entry.actor === 'generator') meta.append(element('span', 'chat-caption', '整体解读'));
+    const badges = { passed: '通过', rejected: '未通过' };
+    if (entry.actor === 'generator') meta.append(element('span', 'chat-caption', `方案 ${entry.candidate || 1} · 整体解读`));
     if (entry.status !== 'complete') {
-      const label = entry.actor === 'reviewer' && entry.status === 'rejected' ? '打回重写' : badges[entry.status];
-      meta.append(element('span', `chat-badge badge-${entry.status}`, label));
+      meta.append(element('span', `chat-badge badge-${entry.status}`, badges[entry.status]));
     }
     const bubble = element('div', 'chat-bubble');
     bubble.append(element('p', '', entry.content || '本次未返回可展示的整体解读。'));
@@ -91,7 +89,7 @@
     entries.slice(dialogueCount).forEach((entry) => {
       if (entry.attempt !== dialogueAttempt) {
         dialogueAttempt = entry.attempt;
-        log.append(element('p', 'chat-round', `第 ${entry.attempt} 版 · ${entry.attempt === 1 ? '初稿' : '重写'}`));
+        log.append(element('p', 'chat-round', `第 ${entry.attempt} 轮生成`));
       }
       log.append(messageNode(entry));
     });
@@ -104,13 +102,13 @@
     pending.hidden = !active;
     progress.textContent = active ? value.message : '';
     const badge = byId('dialogue-state');
-    badge.textContent = active ? '讨论中' : value?.plan ? '已定案' : value ? '已停止' : '等待开始';
+    badge.textContent = active ? '生成中' : value?.plan ? '已选择' : value?.plans?.length ? '待选择' : value ? '已停止' : '等待开始';
     badge.classList.toggle('is-live', active);
     byId('dialogue-count').textContent = value ? `${entries.length + 1} 条记录` : '尚无对话';
     if (value && !entries.length && !active) {
       byId('dialogue-empty').hidden = false;
       byId('dialogue-empty').querySelector('p').textContent = '此任务尚未保存对话记录';
-      byId('dialogue-empty').querySelector('span:last-child').textContent = '后续生成的方案会在这里记录讨论过程。';
+      byId('dialogue-empty').querySelector('span:last-child').textContent = '后续生成的方案会在这里记录解读与校验过程。';
     }
     if (changed && follow) viewport.scrollTop = viewport.scrollHeight;
   }
@@ -132,13 +130,16 @@
   function update() {
     const active = Boolean(job && !settled.includes(job.state));
     const busy = submitting || active;
-    const stale = Boolean(job?.plan && fingerprint !== JSON.stringify(read()));
+    const stale = Boolean(job?.plans?.length && fingerprint !== JSON.stringify(read()));
     byId('generate-plan').disabled = !loaded || busy;
     byId('generate-audio').disabled = busy || stale || !job?.plan;
     byId('play-performance').disabled = busy || stale || !job?.audio_ready;
     byId('generate-audio').textContent = job?.audio_ready ? '2. 重新生成音频' : '2. 生成音频';
     byId('play-performance').textContent = job?.controls_possible ? '3. 再次下发机器人' : '3. 下发机器人';
     byId('cancel-performance').hidden = !active;
+    byId('plan-options').querySelectorAll('button').forEach((button) => {
+      button.disabled = busy || stale;
+    });
     form.querySelectorAll('input, textarea, select').forEach((element) => { element.disabled = busy; });
     byId('poetry-cipai-field').hidden = byId('poetry-form').value !== 'ci';
     const original = radios.find((radio) => radio.checked).value === 'original';
@@ -150,35 +151,48 @@
   function show(value) {
     job = value;
     showDialogue(job);
-    if (!job?.plan) {
-      renderedPlan = '';
-      byId('plan-title').textContent = '逐句表演方案';
-      byId('plan-note').textContent = '通过校验与点评后，完整方案将在这里展示。';
-      byId('plan-table-wrap').hidden = true;
-      byId('plan-lines').replaceChildren();
-      byId('plan-interpretation').hidden = true;
+    const view = JSON.stringify([job?.id, job?.plans, job?.selected_plan]);
+    if (renderedPlan !== view) {
+      renderedPlan = view;
+      byId('plan-note').textContent = job?.plans?.length
+        ? job.plan ? `已选择方案 ${job.selected_plan + 1}。切换方案后需重新生成音频。` : '比较正文与逐句安排，选择一个方案后生成音频。'
+        : '输入题目，一次生成 3 个完整方案，由你选择。';
+      byId('plan-options').replaceChildren(...(job?.plans || []).map((plan, index) => {
+        const selected = job.selected_plan === index;
+        const card = element('article', `plan-option${selected ? ' is-selected' : ''}`);
+        const header = element('div', 'plan-option-heading');
+        const title = element('h3', '', `方案 ${index + 1} · ${plan.title}`);
+        const choose = element('button', `button${selected ? ' primary' : ''}`, selected ? '已选择' : `选择方案 ${index + 1}`);
+        choose.type = 'button';
+        choose.setAttribute('aria-pressed', String(selected));
+        choose.addEventListener('click', () => selectPlan(index));
+        header.append(title, choose);
+        card.append(header, element('p', 'plan-source', [plan.era, plan.author, plan.source_note].filter(Boolean).join(' · ')));
+        const wrap = element('div', 'plan-table-wrap');
+        const table = element('table', 'plan-table');
+        const head = element('thead');
+        const headings = element('tr');
+        ['正文', '语气', '表情', '动作'].forEach((label) => {
+          const cell = element('th', '', label);
+          cell.scope = 'col';
+          headings.append(cell);
+        });
+        head.append(headings);
+        const body = element('tbody');
+        plan.lines.forEach((line) => {
+          const row = element('tr');
+          [line.text, line.direction, line.expression, line.action || '延续当前动作']
+            .forEach((text) => row.append(element('td', '', text)));
+          body.append(row);
+        });
+        table.append(head, body);
+        wrap.append(table);
+        card.append(wrap);
+        return card;
+      }));
     }
     if (!job) { update(); return; }
     feedback(byId('performance-feedback'), job.message, ['failed', 'unknown'].includes(job.state));
-    const view = JSON.stringify([job.id, job.plan]);
-    if (job.plan && renderedPlan !== view) {
-      renderedPlan = view;
-      const plan = job.plan;
-      byId('plan-title').textContent = plan.title;
-      byId('plan-note').textContent = [plan.era, plan.author, plan.source_note].filter(Boolean).join(' · ');
-      byId('plan-interpretation').textContent = plan.interpretation ? `整体情感与意境：${plan.interpretation}` : '';
-      byId('plan-interpretation').hidden = !plan.interpretation;
-      byId('plan-lines').replaceChildren(...plan.lines.map((line) => {
-        const row = document.createElement('tr');
-        [line.text, line.direction, line.expression, line.action || '延续当前动作'].forEach((text) => {
-          const cell = document.createElement('td');
-          cell.textContent = text;
-          row.append(cell);
-        });
-        return row;
-      }));
-      byId('plan-table-wrap').hidden = false;
-    }
     const labels = { requested: '已请求', started: '执行中', ended: '已完成', interrupted: '已中断', failed: '失败' };
     byId('performance-actions').textContent = Object.values(job.actions)
       .map((action) => `${action.name}：${labels[action.state] || action.state}`).join('；');
@@ -242,6 +256,23 @@
       // Query instead of resubmitting: a lost response must not replay robot controls.
       job = null;
       loaded = false;
+      await watch();
+      feedback(byId('performance-feedback'), error.message, true);
+    } finally {
+      submitting = false;
+      update();
+    }
+  }
+
+  async function selectPlan(index) {
+    if (submitting || !job || !settled.includes(job.state) || fingerprint !== JSON.stringify(read())) return;
+    submitting = true;
+    clearTimeout(timer);
+    update();
+    try {
+      const { performance } = await api(`performances/${job.id}/select`, { plan_index: index });
+      show(performance);
+    } catch (error) {
       await watch();
       feedback(byId('performance-feedback'), error.message, true);
     } finally {

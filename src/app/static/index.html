@@ -91,7 +91,7 @@
             </div>
           </details>
           <div class="action-row generation-actions">
-            <button class="button primary" type="submit" id="generate-plan" disabled>1. 生成方案</button>
+            <button class="button primary" type="submit" id="generate-plan" disabled>1. 生成 3 个方案</button>
             <button class="button" type="button" id="generate-audio" disabled>2. 生成音频</button>
             <button class="button" type="button" id="play-performance" disabled>3. 下发机器人</button>
           </div>
@@ -100,19 +100,17 @@
         <p class="feedback" id="performance-feedback" role="status" aria-live="polite"></p>
         <p class="feedback" id="performance-actions" role="status" aria-live="polite"></p>
         <button class="button" type="button" id="cancel-performance" hidden>停止当前步骤</button>
-      </div>
-      <div class="workbench-right">
         <section class="dialogue-panel" aria-labelledby="dialogue-title">
           <div class="dialogue-heading">
-            <div><p class="dialogue-kicker">创作过程</p><h2 id="dialogue-title">智能体对话</h2></div>
+            <div><p class="dialogue-kicker">创作过程</p><h2 id="dialogue-title">生成记录</h2></div>
             <span class="dialogue-state" id="dialogue-state">等待开始</span>
           </div>
-          <p class="dialogue-description">从诗意解读到审稿定案，记录每一轮的讨论。</p>
+          <p class="dialogue-description">记录三个方案的整体解读与规则校验。</p>
           <div class="dialogue-scroll" id="dialogue-scroll" tabindex="0" aria-label="可滚动的对话记录">
             <div class="dialogue-empty" id="dialogue-empty">
               <span class="dialogue-empty-mark" aria-hidden="true">诗</span>
               <p>好诗意，值得细细推敲</p>
-              <span>生成方案后，在这里查看解读、点评与修改过程。</span>
+              <span>一次生成三个方案，比较后选择喜欢的一份。</span>
             </div>
             <div id="dialogue-log" role="log" aria-label="智能体对话记录" aria-live="polite" aria-relevant="additions" aria-atomic="false"></div>
             <div class="dialogue-pending" id="dialogue-pending" hidden>
@@ -120,20 +118,16 @@
               <span id="dialogue-progress"></span>
             </div>
           </div>
-          <div class="dialogue-footer"><span>生成 · 校验 · 点评</span><span id="dialogue-count">尚无对话</span></div>
+          <div class="dialogue-footer"><span>生成 · 校验 · 手动选择</span><span id="dialogue-count">尚无对话</span></div>
         </section>
+      </div>
+      <div class="workbench-right">
         <section class="draft" aria-labelledby="plan-title">
-          <div class="draft-head"><h2 id="plan-title">逐句表演方案</h2></div>
-          <p class="feedback plan-note" id="plan-note">输入题目，生成正文、语气、表情和动作，点评通过后展示方案。</p>
-          <p class="feedback" id="plan-interpretation" hidden></p>
-          <div class="plan-table-wrap" id="plan-table-wrap" hidden>
-            <table class="plan-table">
-              <thead><tr><th scope="col">正文</th><th scope="col">语气</th><th scope="col">表情</th><th scope="col">动作</th></tr></thead>
-              <tbody id="plan-lines"></tbody>
-            </table>
-          </div>
+          <div class="draft-head"><h2 id="plan-title">方案对比与选择</h2></div>
+          <p class="feedback plan-note" id="plan-note">输入题目，一次生成 3 个完整方案，由你选择。</p>
+          <div id="plan-options" class="plan-options"></div>
         </section>
-        <section class="review" id="audio-section" hidden aria-label="朗诵音频">
+        <section id="audio-section" hidden aria-label="朗诵音频">
           <audio id="poetry-audio" controls preload="metadata"></audio>
           <a class="button" id="download-audio">下载 WAV</a>
         </section>

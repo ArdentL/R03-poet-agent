@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Literal
 
 from pydantic import Field, ValidationError
@@ -11,21 +10,12 @@ from contracts import Model
 
 
 class DialogueEntry(Model):
-    actor: Literal["generator", "reviewer", "validator"]
+    actor: Literal["generator", "validator"]
     attempt: int = Field(ge=1, le=3)
-    status: Literal["complete", "passed", "rejected", "invalid"] = "complete"
+    candidate: int | None = Field(default=None, ge=1, le=3)
+    status: Literal["complete", "passed", "rejected"] = "complete"
     content: str = ""
     issues: list[str] = Field(default_factory=list)
-
-
-def interpretation_only(raw: str) -> str:
-    """Keep an interpretation even when another plan field fails validation."""
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return ""
-    value = data.get("interpretation") if isinstance(data, dict) else None
-    return value if isinstance(value, str) else ""
 
 
 def validation_summary(error: ValueError) -> str:

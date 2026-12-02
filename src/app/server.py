@@ -11,7 +11,7 @@ from typing import Any
 
 from contracts import IntegrationError
 
-from .performance import PerformanceManager, StageRequest
+from .performance import PerformanceManager, PlanSelection, StageRequest
 from .settings import SettingsError, SettingsStore, public_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -151,7 +151,7 @@ class PoetryHandler(BaseHTTPRequestHandler):
         action = actions.get(self.path)
         parts = self.path.strip("/").split("/")
         if len(parts) == 4 and parts[:2] == ["api", "performances"]:
-            if parts[3] in {"audio", "play", "cancel"}:
+            if parts[3] in {"audio", "play", "cancel", "select"}:
                 action = partial(self.advance_performance, parts[2], parts[3])
         if action is None:
             self.reply({"error": "操作不存在。"}, HTTPStatus.NOT_FOUND)
@@ -184,6 +184,9 @@ class PoetryHandler(BaseHTTPRequestHandler):
         }
         if stage == "cancel":
             job = self.performances.cancel(job_id)
+        elif stage == "select":
+            selection = PlanSelection.model_validate(data)
+            job = self.performances.select(job_id, selection.plan_index)
         else:
             request = StageRequest.model_validate(data)
             job = operations[stage](job_id, request.id)

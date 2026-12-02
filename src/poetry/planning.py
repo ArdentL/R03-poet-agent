@@ -10,10 +10,9 @@ from importlib.resources import files
 
 from contracts import RobotInventory
 
-from .dialogue import DialogueEntry, interpretation_only, validation_summary
+from .dialogue import DialogueEntry, validation_summary
 from .llm import ModelSettings, call_model
-from .model import POETRY_FORMS, Poem, PoetrySpec
-from .reviewing import review_plan
+from .model import POETRY_FORMS, PlanOptions, Poem, PoetrySpec
 
 CODE_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.IGNORECASE | re.DOTALL)
 NARRATION_LIMIT = 3000
@@ -97,7 +96,7 @@ def validate_plan(spec: PoetrySpec, poem: Poem, inventory: RobotInventory) -> No
     render_prompt(spec, poem)
 
 
-def generate_plan(
+def generate_plans(
     spec: PoetrySpec,
     inventory: RobotInventory,
     llm: ModelSettings,
@@ -105,7 +104,7 @@ def generate_plan(
     *,
     on_progress: Callable[[str], None] | None = None,
     on_dialogue: Callable[[DialogueEntry], None] | None = None,
-) -> Poem:
+) -> list[Poem]:
     capabilities = performance_capabilities(inventory)
     instruction = files("poetry").joinpath("prompts/planning.md").read_text(encoding="utf-8")
     request = spec.model_dump() | {
@@ -121,21 +120,21 @@ def generate_plan(
             raise InterruptedError("任务已取消。")
         if on_progress:
             operation = "生成" if attempt == 0 else "重写"
-            on_progress(f"生成智能体正在{operation}方案（第 {attempt + 1}/3 次）…")
-        raw = call_model(llm, messages, max_tokens=16384).strip()
+            on_progress(f"生成智能体正在{operation} 3 个候选方案（第 {attempt + 1}/3 次）…")
+        raw = call_model(llm, messages, max_tokens=32768).strip()
         if cancel.is_set():
             raise InterruptedError("任务已取消。")
         fence = CODE_FENCE.fullmatch(raw)
         response = fence.group(1) if fence else raw
-        if on_dialogue:
-            on_dialogue(
-                DialogueEntry(
-                    actor="generator", attempt=attempt + 1, content=interpretation_only(response)
-                )
-            )
         try:
-            poem = Poem.model_validate_json(response)
-            validate_plan(spec, poem, capabilities)
+            plans = PlanOptions.model_validate_json(response).plans
+            for index, poem in enumerate(plans, 1):
+                try:
+                    validate_plan(spec, poem, capabilities)
+                except ValueError as exc:
+                    raise ValueError(f"方案 {index}：{exc}") from exc
+            if len({poem.model_dump_json() for poem in plans}) != 3:
+                raise ValueError("必须提供 3 个不同的方案，不能重复。")
         except ValueError as exc:
             detail = validation_summary(exc)
             feedback = f"方案未通过检查：{detail}"
@@ -145,41 +144,37 @@ def generate_plan(
                         actor="validator",
                         attempt=attempt + 1,
                         status="rejected",
-                        content="方案校验未通过。"
+                        content="候选方案校验未通过。"
                         + ("请重写后重新校验。" if attempt < 2 else "已达到重写次数上限。"),
                         issues=[detail],
                     )
                 )
         else:
             if on_dialogue:
+                for index, poem in enumerate(plans, 1):
+                    on_dialogue(
+                        DialogueEntry(
+                            actor="generator",
+                            attempt=attempt + 1,
+                            candidate=index,
+                            content=poem.interpretation,
+                        )
+                    )
                 on_dialogue(
                     DialogueEntry(
                         actor="validator",
                         attempt=attempt + 1,
                         status="passed",
-                        content="结构与规则校验通过，交由点评智能体审阅。",
+                        content="3 个方案均通过结构与规则校验，请手动选择一个继续。",
                     )
                 )
-            if on_progress:
-                on_progress(f"结构校验通过，点评智能体正在评审（第 {attempt + 1}/3 次）…")
-            review = review_plan(
-                spec,
-                poem,
-                capabilities,
-                llm,
-                cancel,
-                generation_attempt=attempt + 1,
-                on_dialogue=on_dialogue,
-            )
-            if review.approved:
-                return poem
-            feedback = "点评智能体打回重写：" + review.model_dump_json()
+            return plans
         if attempt == 2:
             raise ValueError(f"方案连续三次未通过检查：{feedback}")
         messages.extend(
             [
                 {"role": "assistant", "content": raw},
-                {"role": "user", "content": f"{feedback} 请根据以上意见重新生成完整 JSON。"},
+                {"role": "user", "content": f"{feedback} 请重新生成包含 3 个完整方案的 JSON。"},
             ]
         )
     raise AssertionError("Unreachable")

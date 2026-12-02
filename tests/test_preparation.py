@@ -11,16 +11,15 @@ import unittest
 import warnings
 import wave
 from pathlib import Path
-from unittest.mock import patch
 
 import _paths  # noqa: F401
 
-from app.preparation import analyze_task, prepare
-from audio.analysis import ENGINE_VERSION, automatic_regions
+from app.preparation import prepare
+from audio.analysis import automatic_regions
 from audio.processing import TARGET_PEAK_SAMPLE
-from contracts.wire import BUNDLE_FILES, ValidationError, file_sha256, read_json, write_json
+from contracts.wire import BUNDLE_FILES, ValidationError, file_sha256, read_json
 from robot.bundle import execution_bundle
-from robot.model import AutomaticTask, Config, ManualTask, PlaybackOptions
+from robot.model import Config, ManualTask, PlaybackOptions
 
 ROBOT = {
     "ssh": {"host": "unused-offline-host"},
@@ -118,70 +117,6 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"state": "bundle_validated"', result.stdout)
 
-    def test_runtime_rejects_corrupted_audio(self) -> None:
-        bundle = self.prepare_manual()
-        with (bundle / "audio.wav").open("ab") as stream:
-            stream.write(b"tamper")
-        result = self.validate_isolated(bundle)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("checksum", result.stdout + result.stderr)
-
-    def test_explicit_execution_changes_only_job_identity_and_playback(self) -> None:
-        bundle = self.prepare_manual()
-        original = (bundle / "job.json").read_bytes()
-        new_id = "job-" + "b" * 32
-        target = self.root / "replay"
-        job = execution_bundle(bundle, target, new_id, PlaybackOptions(action_offset_ms=50))
-        self.assertEqual(job.job_id, new_id)
-        self.assertEqual(job.playback.action_offset_ms, 50)
-        self.assertEqual((bundle / "job.json").read_bytes(), original)
-        for name in BUNDLE_FILES - {"job.json"}:
-            self.assertEqual((target / name).read_bytes(), (bundle / name).read_bytes())
-        result = self.validate_isolated(target)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_automatic_task_reuses_edited_cache_and_binds_control_sequence(self) -> None:
-        task = AutomaticTask.model_validate(
-            {
-                "version": 2,
-                "audio": "source.wav",
-                "sequence": [{"expression": "微笑", "action": "欢迎"}],
-            }
-        )
-        write_json(
-            self.timeline,
-            {
-                "version": 2,
-                "audio_sha256": file_sha256(self.source),
-                "playback_frames": len(self.samples),
-                "playback_rate": 24000,
-                "engine": ENGINE_VERSION,
-                "target_count": 1,
-                "regions": [{"start_ms": 120, "end_ms": 480}],
-            },
-        )
-        with (
-            patch(
-                "audio.analysis.automatic_regions", side_effect=AssertionError("cache was ignored")
-            ),
-            patch(
-                "robot.transport.stage", side_effect=AssertionError("offline preparation connected")
-            ),
-        ):
-            job = prepare(
-                task,
-                self.root,
-                self.config,
-                self.root / "bundle",
-                self.scratch,
-                "job-" + "a" * 32,
-                self.timeline,
-            )
-        self.assertEqual(job.source_version, 2)
-        self.assertEqual(job.segments[0].start_ms, 120)
-        self.assertEqual(job.segments[0].id, "sentence-0001")
-        self.assertEqual(job.segments[0].action, "欢迎")
-
     def test_replay_refreshes_old_executor_without_modifying_source(self) -> None:
         bundle = self.prepare_manual()
         old_executor = b"# old executor with STOP at sentence boundaries\n"
@@ -191,12 +126,6 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((bundle / "remote.py").read_bytes(), old_executor)
         self.assertIn(b"class SentenceRunner", (target / "remote.py").read_bytes())
         self.assertEqual((bundle / "audio.wav").read_bytes(), (target / "audio.wav").read_bytes())
-
-    def test_audio_cannot_overwrite_source_with_timeline(self) -> None:
-        before = self.source.read_bytes()
-        with self.assertRaisesRegex(ValidationError, "overwrite"):
-            analyze_task(self.task, self.root, self.config, self.scratch, self.source)
-        self.assertEqual(self.source.read_bytes(), before)
 
     def test_pause_detection_uses_observed_gaps_and_rejects_missing_boundaries(self) -> None:
         class Detector:

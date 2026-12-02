@@ -14,11 +14,10 @@ from unittest.mock import patch
 import _paths  # noqa: F401
 
 from robot.runtime.remote import (
+    Cancelled,
     Control,
     OutcomeUnknown,
     RosDriver,
-    SentenceRunner,
-    sentence_ranges,
 )
 
 
@@ -35,7 +34,7 @@ class FakeDriver(RosDriver):
         self.control = Control()
         self.Dialogue = SimpleNamespace(FREME_START=1, FREME_PROCESSING=2, FREME_END=3)
         self.active_action = self.active_session = self.current_expression = None
-        self.player_start = self.player_end = self.runner = None
+        self.player_start = self.player_end = self.runner = self.audio_runner = None
         self.frame_index = 0
         self.monitoring = False
         self.now = 0.0
@@ -65,7 +64,7 @@ class FakeDriver(RosDriver):
         self, command: str, strings: tuple[str, ...] = (), ints: tuple[int, ...] = ()
     ) -> Any:
         self.calls.append((command, strings, ints))
-        session = self.active_session
+        session = strings[0].replace("/expression/", "/dialogue/").replace("/action/", "/dialogue/")
         if command == "head_command":
             channel = "expression"
             start = SimpleNamespace(
@@ -78,6 +77,7 @@ class FakeDriver(RosDriver):
             channel = "action"
             start = SimpleNamespace(msg_type="servo_status", action_id=strings[0], status=1)
             end = SimpleNamespace(msg_type="servo_status", action_id=strings[0], status=4)
+        self.history.append((channel + "_submit", session, self.now))
         self.later(0.001, lambda: self.on_event(start))
         if self.missing != channel:
             self.later(
@@ -92,7 +92,12 @@ class FakeDriver(RosDriver):
         if state == self.Dialogue.FREME_START:
             self.history.append(("submit", session, self.now))
             self.later(
-                0.001, lambda: self.on_player(SimpleNamespace(dialogue_id=session, status=1))
+                0.001,
+                lambda: self.finish_channel(
+                    "audio_start",
+                    session,
+                    lambda: self.on_player(SimpleNamespace(dialogue_id=session, status=1)),
+                ),
             )
         elif state == self.Dialogue.FREME_PROCESSING:
             self.pcm.extend(data)
@@ -148,18 +153,23 @@ class SentencePlaybackTests(unittest.TestCase):
         ):
             driver.play_sequence(self.job, self.root)
 
-    def test_next_sentence_waits_for_all_three_end_orders_without_stop(self) -> None:
+    def test_audio_advances_on_its_end_while_cues_wait_in_all_end_orders(self) -> None:
         for order in itertools.permutations(("audio", "expression", "action")):
             with self.subTest(order=order):
                 driver = FakeDriver(dict(zip(order, (0.6, 0.8, 1.0), strict=True)))
                 self.run_driver(driver)
                 submissions = [e for e in driver.history if e[0] == "submit"]
                 self.assertEqual(len(submissions), 2)
-                first_end = [
-                    e[2] for e in driver.history if e[1] == submissions[0][1] and e[0] != "submit"
-                ]
-                self.assertEqual(len(first_end), 3)
-                self.assertGreaterEqual(submissions[1][2], max(first_end))
+                first = {e[0]: e[2] for e in driver.history if e[1] == submissions[0][1]}
+                second = {e[0]: e[2] for e in driver.history if e[1] == submissions[1][1]}
+                self.assertGreaterEqual(second["submit"], first["audio"])
+                self.assertLessEqual(second["submit"] - first["audio"], 0.02)
+                for channel in ("expression", "action"):
+                    self.assertGreaterEqual(
+                        second[channel + "_submit"],
+                        max(first["expression"], first["action"], second["audio_start"]),
+                    )
+                self.assertGreaterEqual(driver.now, max(second.values()))
                 self.assertEqual(bytes(driver.pcm), self.pcm)
                 actions = [c for c in driver.calls if c[0] == "servo_action"]
                 self.assertEqual([c[1][1] for c in actions], ["默认_body", "指向右前"])
@@ -168,40 +178,45 @@ class SentencePlaybackTests(unittest.TestCase):
                 self.assertIsNone(driver.active_session)
                 self.assertIsNone(driver.active_action)
 
-    def test_missing_expression_or_action_end_never_advances(self) -> None:
+    def test_missing_cue_end_does_not_block_audio_but_times_out_without_next_cues(self) -> None:
         for missing in ("expression", "action", "audio"):
             with self.subTest(missing=missing):
                 driver = FakeDriver({"audio": 0.4, "expression": 0.6, "action": 0.8}, missing)
                 with self.assertRaises(OutcomeUnknown):
                     self.run_driver(driver)
-                self.assertEqual(sum(e[0] == "submit" for e in driver.history), 1)
+                self.assertEqual(
+                    sum(e[0] == "submit" for e in driver.history), 1 if missing == "audio" else 2
+                )
+                self.assertEqual(sum(c[0] == "head_command" for c in driver.calls), 1)
 
-    def test_only_matching_started_events_complete_a_sentence(self) -> None:
-        driver = FakeDriver({})
-        self.job["playback"] = driver.options
-        runner = SentenceRunner(driver, self.job, self.job["segments"][0])
-        driver.player_start = 0.0
-        with patch("robot.runtime.remote.emit"):
-            runner.pump()
-            runner.on_expression("微笑", 4)
-            self.assertFalse(runner.expression_ended)
-            runner.on_expression("伤心", 1)
-            self.assertFalse(runner.expression_started)
-            runner.on_action("old/action", 4)
-            self.assertFalse(runner.action_ended)
-            with self.assertRaises(OutcomeUnknown):
-                runner.on_action(runner.action_id, 4)
+    def test_cue_backlog_preserves_every_sentence_after_all_audio_ends(self) -> None:
+        self.job["segments"] = [
+            self.job["segments"][0]
+            | {"id": f"sentence-{i + 1:04d}", "start_ms": i * 200, "end_ms": i * 200 + 150}
+            for i in range(4)
+        ]
+        driver = FakeDriver({"audio": 0.1, "expression": 0.7, "action": 0.9})
+        driver.options["action_timeout"] = 1.0
+        self.run_driver(driver)
+        sessions = [e[1] for e in driver.history if e[0] == "submit"]
+        self.assertEqual(len(sessions), 4)
+        events = [{e[0]: e[2] for e in driver.history if e[1] == s} for s in sessions]
+        self.assertLess(events[-1]["audio"], events[0]["action"])
+        for previous, current in zip(events, events[1:]):
+            for channel in ("expression", "action"):
+                self.assertGreaterEqual(
+                    current[channel + "_submit"], max(previous["expression"], previous["action"])
+                )
+        self.assertGreaterEqual(driver.now, events[-1]["action"])
+        self.assertEqual(bytes(driver.pcm), self.pcm)
 
-    def test_sentence_ranges_partition_silence_and_speech_without_loss(self) -> None:
-        ranges = sentence_ranges(self.job)
-        self.assertEqual([(start, end) for _, start, end in ranges], [(0, 9000), (9000, 19200)])
-
-    def test_stale_player_end_cannot_finish_current_sentence(self) -> None:
-        driver = FakeDriver({})
-        driver.active_session = "new"
-        driver.player_start = 1.0
-        driver.on_player(SimpleNamespace(dialogue_id="old", status=2))
-        self.assertIsNone(driver.player_end)
+    def test_cancel_during_final_drain_does_not_dispatch_queued_cues(self) -> None:
+        driver = FakeDriver({"audio": 0.1, "expression": 0.9, "action": 1.0})
+        driver.later(0.7, lambda: driver.control.cancel("test cancellation"))
+        with self.assertRaises(Cancelled):
+            self.run_driver(driver)
+        self.assertEqual(sum(e[0] == "audio" for e in driver.history), 2)
+        self.assertEqual(sum(c[0] == "head_command" for c in driver.calls), 1)
 
 
 if __name__ == "__main__":
